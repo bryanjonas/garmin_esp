@@ -1,0 +1,295 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Garmin ESP Bridge</title>
+<style>
+:root{--bg:#f4f5f7;--card:#fff;--ink:#16181d;--mute:#656d7a;--line:#e1e4ea;--acc:#0a6cff;--acc-ink:#fff;--ok:#12805c;--warn:#b25e00;--bad:#c42b2b;--chip:#eef1f6}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1115;--card:#181b21;--ink:#e8eaee;--mute:#99a1ae;--line:#2a2f38;--acc:#4c9aff;--acc-ink:#06101f;--ok:#3ecf9b;--warn:#f0a23b;--bad:#ff6b6b;--chip:#222730}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+header{padding:14px 16px 0;max-width:760px;margin:0 auto}
+h1{font-size:18px;margin:0 0 2px}
+.sub{color:var(--mute);font-size:13px}
+nav{display:flex;gap:2px;max-width:760px;margin:12px auto 0;padding:0 12px;overflow-x:auto;border-bottom:1px solid var(--line)}
+nav button{background:none;border:0;border-bottom:2px solid transparent;padding:10px 12px;color:var(--mute);font:inherit;cursor:pointer;white-space:nowrap}
+nav button.on{color:var(--ink);border-color:var(--acc);font-weight:600}
+main{max-width:760px;margin:0 auto;padding:14px 16px 40px}
+section{display:none}section.on{display:block}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 16px;margin-bottom:12px}
+.card h2{font-size:13px;text-transform:uppercase;letter-spacing:.05em;color:var(--mute);margin:0 0 10px;font-weight:600}
+.row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:7px 0;border-top:1px solid var(--line)}
+.row:first-of-type{border-top:0}
+.row .k{color:var(--mute)}
+.chip{display:inline-block;padding:2px 9px;border-radius:99px;background:var(--chip);font-size:13px}
+.chip.ok{color:var(--ok)}.chip.warn{color:var(--warn)}.chip.bad{color:var(--bad)}
+button.btn{background:var(--acc);color:var(--acc-ink);border:0;border-radius:8px;padding:8px 14px;font:inherit;font-weight:600;cursor:pointer}
+button.btn.sec{background:var(--chip);color:var(--ink)}
+button.btn.danger{background:none;color:var(--bad);border:1px solid var(--line)}
+button.btn:disabled{opacity:.5;cursor:default}
+.actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
+input[type=text],input[type=password],input[type=number]{width:100%;padding:9px 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--ink);font:inherit}
+label.f{display:block;font-size:13px;color:var(--mute);margin:10px 0 4px}
+.list .item{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:10px 4px;border-top:1px solid var(--line);cursor:pointer}
+.list .item:first-child{border-top:0}
+.list .item:hover{background:var(--chip)}
+.list .meta{color:var(--mute);font-size:13px}
+.bar{height:6px;border-radius:3px;background:var(--chip);overflow:hidden;margin-top:8px}
+.bar>i{display:block;height:100%;background:var(--acc);width:0}
+.msg{margin-top:10px;font-size:14px;min-height:1.2em}
+.msg.bad{color:var(--bad)}.msg.ok{color:var(--ok)}
+.toggle{display:flex;justify-content:space-between;align-items:center;gap:14px;padding:10px 0;border-top:1px solid var(--line)}
+.toggle:first-of-type{border-top:0}
+.toggle small{display:block;color:var(--mute)}
+.toggle input{width:42px;height:24px;accent-color:var(--acc)}
+table{width:100%;border-collapse:collapse}
+td{padding:8px 4px;border-top:1px solid var(--line);vertical-align:middle}
+tr:first-child td{border-top:0}
+td.n{word-break:break-all}
+td.r{text-align:right;white-space:nowrap}
+a{color:var(--acc)}
+.banner{background:var(--chip);border-left:3px solid var(--warn);padding:10px 12px;border-radius:6px;margin-bottom:12px}
+</style>
+</head>
+<body>
+<header>
+  <h1>Garmin ESP Bridge</h1>
+  <div class="sub" id="hdr">connecting…</div>
+</header>
+<nav id="tabs">
+  <button data-t="overview" class="on">Overview</button>
+  <button data-t="files">Files</button>
+  <button data-t="watch">Watch</button>
+  <button data-t="wifi">Wi-Fi</button>
+  <button data-t="settings">Settings</button>
+</nav>
+<main>
+
+<section id="overview" class="on">
+  <div class="banner" id="apBanner" style="display:none">This device is in setup mode. Open the <a href="#" data-go="wifi">Wi-Fi tab</a> to connect it to your network.</div>
+  <div class="card" id="pinCard" style="display:none">
+    <h2>Pairing</h2>
+    <div>The watch is showing a 6-digit PIN. Enter it here.</div>
+    <label class="f" for="pin">PIN</label>
+    <input type="number" id="pin" inputmode="numeric" placeholder="123456" style="max-width:180px">
+    <div class="actions"><button class="btn" id="pinSend">Send PIN</button></div>
+    <div class="msg" id="pinMsg"></div>
+  </div>
+  <div class="card" id="oaCard" style="display:none">
+    <h2>Sign-in requested</h2>
+    <div><b id="oaApp"></b> on the watch wants you to sign in.</div>
+    <ol style="padding-left:20px;margin:10px 0">
+      <li><a id="oaLink" href="#" target="_blank" rel="noopener">Open the sign-in page</a> and log in.</li>
+      <li>The browser will then try to open an address that doesn't load. That's expected. Copy the full address from the address bar.</li>
+      <li>Paste it here.</li>
+    </ol>
+    <label class="f" for="oaRes">Address you ended up on (it contains <span id="oaKeys"></span>)</label>
+    <input type="text" id="oaRes" autocapitalize="none" autocomplete="off" placeholder="https://…/auth_callback?code=…">
+    <div class="actions"><button class="btn" id="oaSend">Send to watch</button></div>
+    <div class="msg" id="oaMsg"></div>
+  </div>
+  <div class="card">
+    <h2>Watch</h2>
+    <div class="row"><span class="k">Link</span><span id="wLink"></span></div>
+    <div class="row"><span class="k">Address</span><span id="wAddr"></span></div>
+    <div class="row"><span class="k">Last sync</span><span id="wLast"></span></div>
+    <div id="prog" style="display:none"><div class="row"><span class="k" id="pFile"></span><span id="pPct"></span></div><div class="bar"><i id="pBar"></i></div></div>
+    <div class="row"><span class="k">This run</span><span id="wRun"></span></div>
+    <div class="actions"><button class="btn" id="syncBtn">Sync now</button><button class="btn sec" id="discBtn">Reconnect</button></div>
+    <div class="msg" id="ovMsg"></div>
+  </div>
+  <div class="card">
+    <h2>Device</h2>
+    <div class="row"><span class="k">Network</span><span id="dNet"></span></div>
+    <div class="row"><span class="k">Storage</span><span id="dStore"></span></div>
+    <div class="row"><span class="k">Free memory</span><span id="dHeap"></span></div>
+    <div class="row"><span class="k">Clock</span><span id="dClock"></span></div>
+    <div class="row"><span class="k">Uptime / firmware</span><span id="dUp"></span></div>
+  </div>
+</section>
+
+<section id="files">
+  <div class="card">
+    <h2>Stored files</h2>
+    <table id="fileTable"></table>
+    <div class="msg" id="fMsg"></div>
+    <div class="actions"><button class="btn sec" id="fRefresh">Refresh</button><button class="btn danger" id="fDelAll">Delete all</button></div>
+  </div>
+  <div class="sub">Prefixes: <b>a</b> activity, <b>m</b> monitoring, <b>s</b> sleep, <b>f</b> other. Files are standard Garmin FIT files.</div>
+</section>
+
+<section id="watch">
+  <div class="card">
+    <h2>Paired watch</h2>
+    <div class="row"><span class="k">Address</span><span id="tAddr">none</span></div>
+    <div class="actions"><button class="btn danger" id="unbondBtn">Forget bond</button><button class="btn danger" id="clearTarget">Clear watch</button></div>
+    <div class="msg" id="tMsg"></div>
+  </div>
+  <div class="card">
+    <h2>Nearby Garmin devices</h2>
+    <div class="sub" style="margin-bottom:6px">Put the watch in pairing mode, tap it here, then enter the PIN it shows.</div>
+    <div class="list" id="nearList"><div class="meta">Scanning…</div></div>
+  </div>
+</section>
+
+<section id="wifi">
+  <div class="card">
+    <h2>Connection</h2>
+    <div class="row"><span class="k">State</span><span id="wState"></span></div>
+    <div class="row"><span class="k">Network</span><span id="wSsid"></span></div>
+    <div class="row"><span class="k">IP address</span><span id="wIp"></span></div>
+    <div class="row"><span class="k">Setup hotspot</span><span id="wAp"></span></div>
+    <div class="actions"><button class="btn danger" id="wForget">Forget network</button></div>
+  </div>
+  <div class="card">
+    <h2>Connect to a network</h2>
+    <div class="list" id="apList"><div class="meta">Looking for networks…</div></div>
+    <div class="actions"><button class="btn sec" id="scanBtn">Scan again</button></div>
+    <label class="f" for="ssid">Network name (SSID)</label>
+    <input type="text" id="ssid" autocapitalize="none" autocomplete="off">
+    <label class="f" for="pass">Password</label>
+    <input type="password" id="pass" autocomplete="off" placeholder="leave empty for an open network">
+    <div class="actions"><button class="btn" id="connBtn">Connect</button></div>
+    <div class="msg" id="wMsg"></div>
+    <div class="sub" style="margin-top:8px">While connecting, the setup hotspot may drop for a moment. If it does, rejoin it; once the device is online, join your normal network and open the address shown above.</div>
+  </div>
+</section>
+
+<section id="settings">
+  <div class="card">
+    <h2>Sync behaviour</h2>
+    <label class="toggle"><span>Archive on watch after download<small>Marks files archived so the watch stops offering them. Garmin Connect will not see them afterwards.</small></span><input type="checkbox" data-cfg="archive"></label>
+    <label class="toggle"><span>Download all file types<small>Also pull monitoring, sleep and metrics files, not just activities.</small></span><input type="checkbox" data-cfg="alltypes"></label>
+    <label class="toggle"><span>Dump files over serial<small>Debug aid: print each new file as base64 on the serial console.</small></span><input type="checkbox" data-cfg="autodump"></label>
+  </div>
+  <div class="card">
+    <h2>Watch web requests</h2>
+    <div class="sub" style="margin-bottom:8px">Apps that ask the watch's “phone” to make web requests are served by this device over Wi-Fi.</div>
+    <h2 style="margin-top:14px">Recent requests</h2>
+    <table id="reqLog"><tr><td class="meta">None yet.</td></tr></table>
+  </div>
+  <div class="card">
+    <h2>Clock</h2>
+    <div class="row"><span class="k">Device time</span><span id="sClock"></span></div>
+    <div class="actions"><button class="btn sec" id="timeBtn">Set from this browser</button></div>
+    <div class="sub" style="margin-top:8px">The watch's clock is set from this. With internet access the device also uses NTP, but the time zone always comes from here.</div>
+    <div class="msg" id="sMsg"></div>
+  </div>
+  <div class="card">
+    <h2>Device</h2>
+    <div class="actions"><button class="btn danger" id="rebootBtn">Restart device</button></div>
+  </div>
+</section>
+
+</main>
+<script>
+const $=id=>document.getElementById(id);
+const api=async(path,opt)=>{const r=await fetch(path,opt);if(!r.ok)throw new Error(r.status);return r.json()};
+const post=(path,body)=>api(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})});
+const fmtB=n=>n<1024?n+' B':n<1048576?(n/1024).toFixed(1)+' KB':(n/1048576).toFixed(2)+' MB';
+const fmtT=(u,tz)=>u?new Date((u+tz)*1000).toISOString().replace('T',' ').slice(0,19):'not set';
+const chip=(t,c)=>`<span class="chip ${c||''}">${t}</span>`;
+const setMsg=(id,t,c)=>{const e=$(id);e.textContent=t||'';e.className='msg '+(c||'')};
+let S=null, tabChosen=false, autoTime=false;
+
+function show(t){document.querySelectorAll('section').forEach(s=>s.classList.toggle('on',s.id===t));
+ document.querySelectorAll('#tabs button').forEach(b=>b.classList.toggle('on',b.dataset.t===t));
+ if(t==='files')loadFiles(); if(t==='watch')loadNear(); if(t==='wifi')loadNets(false); if(t==='settings')loadProxy(true); location.hash=t}
+$('tabs').onclick=e=>{if(e.target.dataset.t){tabChosen=true;show(e.target.dataset.t)}};
+document.addEventListener('click',e=>{if(e.target.dataset.go){e.preventDefault();tabChosen=true;show(e.target.dataset.go)}});
+
+function render(s){
+ if(!s.time.set&&!autoTime){autoTime=true;post('/api/time',{unix:Math.floor(Date.now()/1000),tz:-new Date().getTimezoneOffset()*60}).catch(()=>{})}
+ S=s; const w=s.watch, y=s.sync, f=s.wifi;
+ $('hdr').textContent=(f.state==='connected'?f.ip:(f.ap?f.ap_ssid+' (setup mode)':'offline'))+' · fw '+s.fw;
+ $('apBanner').style.display=f.state!=='connected'?'block':'none';
+ $('pinCard').style.display=w.need_pin?'block':'none';
+ $('wLink').innerHTML=!w.have_target?chip('no watch selected','warn'):w.ready?chip('connected','ok'):w.connected?chip('connecting…','warn'):chip('searching','warn');
+ $('wAddr').textContent=w.target||'—';
+ $('wLast').textContent=y.last?fmtT(y.last,s.time.tz):'—';
+ $('prog').style.display=y.file?'block':'none';
+ if(y.file){$('pFile').textContent=y.file;const p=y.size?Math.round(100*y.off/y.size):0;$('pPct').textContent=p+'% ('+fmtB(y.off)+' / '+fmtB(y.size)+')';$('pBar').style.width=p+'%'}
+ $('wRun').textContent=y.running?'syncing…':`${y.ok} new, ${y.skip} already stored, ${y.fail} failed`;
+ $('syncBtn').disabled=!w.ready||y.running;
+ $('dNet').innerHTML=f.state==='connected'?`${f.ssid} · ${f.ip} · ${f.rssi} dBm`:chip(f.state,f.state==='connecting'?'warn':'bad');
+ $('dStore').textContent=fmtB(s.storage.used)+' of '+fmtB(s.storage.total);
+ $('dHeap').textContent=fmtB(s.heap);
+ $('dClock').textContent=fmtT(s.time.unix,s.time.tz);
+ $('sClock').textContent=fmtT(s.time.unix,s.time.tz);
+ $('dUp').textContent=Math.floor(s.uptime/3600)+'h '+Math.floor(s.uptime/60)%60+'m · '+s.fw;
+ $('tAddr').textContent=w.target||'none';
+ $('wState').innerHTML=chip(f.state,f.state==='connected'?'ok':f.state==='failed'?'bad':'warn')+(f.state==='failed'&&f.reason?` <span class="meta">reason ${f.reason}${f.reason===15||f.reason===2?' – wrong password?':''}</span>`:'');
+ $('wSsid').textContent=f.ssid||'—'; $('wIp').textContent=f.ip||'—';
+ $('wAp').innerHTML=f.ap?chip(f.ap_ssid+' · '+f.ap_clients+' client(s)','warn'):chip('off');
+ $('wForget').disabled=!f.saved;
+ document.querySelectorAll('[data-cfg]').forEach(i=>{if(document.activeElement!==i)i.checked=!!s.cfg[i.dataset.cfg]});
+ if(!tabChosen&&!location.hash){tabChosen=true;show(f.state==='connected'?'overview':'wifi')}
+ else if(!tabChosen&&location.hash){tabChosen=true;show(location.hash.slice(1))}
+ // result of a pending connect attempt
+ if(connecting){ if(f.state==='connected'){setMsg('wMsg','Connected. Saved. Address: http://'+f.ip+'/','ok');connecting=false}
+   else if(f.state==='failed'){setMsg('wMsg','Could not connect (reason '+f.reason+'). Check the password and try again.','bad');connecting=false}}
+}
+let connecting=false;
+async function pollOauth(){try{const o=await api('/api/oauth');
+  $('oaCard').style.display=o.pending?'block':'none';
+  if(o.pending){$('oaApp').textContent=o.app||'An app';$('oaLink').href=o.url;$('oaKeys').textContent=o.keys||'code'}}catch(e){} setTimeout(pollOauth,3000)}
+$('oaSend').onclick=async()=>{const r=await post('/api/oauth',{result:$('oaRes').value.trim()});setMsg('oaMsg',r.ok?'Sent. The watch should continue.':r.msg,r.ok?'ok':'bad');if(r.ok)$('oaRes').value=''};
+async function poll(){try{render(await api('/api/status'))}catch(e){$('hdr').textContent='device unreachable – retrying…'}setTimeout(poll,connecting?1500:2500)}
+
+$('syncBtn').onclick=async()=>{await post('/api/sync');setMsg('ovMsg','Sync requested.')};
+$('discBtn').onclick=async()=>{await post('/api/watch/disconnect');setMsg('ovMsg','Reconnecting…')};
+$('pinSend').onclick=async()=>{const v=$('pin').value;if(!v)return;const r=await post('/api/pin',{pin:+v});setMsg('pinMsg',r.ok?'PIN sent.':r.msg,r.ok?'ok':'bad')};
+
+async function loadFiles(){
+ try{const l=(await api('/api/files')).sort((a,b)=>b.name.localeCompare(a.name));
+  $('fileTable').innerHTML=l.length?l.map(f=>`<tr><td class="n"><a href="/files/${f.name}">${f.name}</a></td><td class="r">${fmtB(f.size)}</td><td class="r"><button class="btn danger" data-del="${f.name}">Delete</button></td></tr>`).join(''):'<tr><td class="meta">No files yet.</td></tr>';
+ }catch(e){setMsg('fMsg','Could not load files','bad')}}
+$('fileTable').onclick=async e=>{const n=e.target.dataset.del;if(n&&confirm('Delete '+n+'?')){await api('/api/files?name='+encodeURIComponent(n),{method:'DELETE'});loadFiles()}};
+$('fRefresh').onclick=loadFiles;
+$('fDelAll').onclick=async()=>{if(confirm('Delete ALL stored files from the device?')){await api('/api/files?name=all',{method:'DELETE'});setTimeout(loadFiles,800)}};
+
+async function loadNear(){
+ try{const l=await api('/api/watch/nearby');
+  $('nearList').innerHTML=l.length?l.map(d=>`<div class="item" data-addr="${d.addr}"><span>${d.name||'Garmin device'}<div class="meta">${d.addr}</div></span><span class="meta">${d.rssi} dBm</span></div>`).join(''):'<div class="meta">No Garmin devices seen. Make sure Bluetooth is on and the watch is awake.</div>';
+ }catch(e){}}
+$('nearList').onclick=async e=>{const it=e.target.closest('.item');if(!it)return;
+ if(confirm('Use '+it.dataset.addr+' as the watch?')){const r=await post('/api/watch/target',{addr:it.dataset.addr});setMsg('tMsg',r.ok?'Watch selected. If it asks for a PIN, enter it on the Overview tab.':r.msg,r.ok?'ok':'bad');if(r.ok)show('overview')}};
+setInterval(()=>{if($('watch').classList.contains('on'))loadNear()},4000);
+$('unbondBtn').onclick=async()=>{if(confirm('Forget the Bluetooth bond? The watch will ask for a PIN again.')){await post('/api/watch/unbond');setMsg('tMsg','Bond removed.','ok')}};
+$('clearTarget').onclick=async()=>{if(confirm('Stop connecting to this watch?')){await post('/api/watch/target',{addr:''});setMsg('tMsg','Cleared.','ok')}};
+
+function drawNets(l){$('apList').innerHTML=l.length?l.map(n=>`<div class="item" data-ssid="${n.ssid.replace(/"/g,'&quot;')}"><span>${n.ssid.replace(/</g,'&lt;')}</span><span class="meta">${n.secure?'🔒 ':''}${n.rssi} dBm</span></div>`).join(''):'<div class="meta">No networks found yet.</div>'}
+let scanTimer=null;
+async function loadNets(refresh){
+ clearTimeout(scanTimer);
+ try{const r=await api('/api/wifi/scan'+(refresh?'?refresh=1':''));
+  drawNets(r.networks);
+  $('scanBtn').disabled=r.scanning;$('scanBtn').textContent=r.scanning?'Scanning…':'Scan again';
+  if(r.scanning)scanTimer=setTimeout(()=>loadNets(false),1200);
+  else if(!r.networks.length&&r.age<0)scanTimer=setTimeout(()=>loadNets(false),1500);
+ }catch(e){$('apList').innerHTML='<div class="meta">Could not load networks – try again.</div>';$('scanBtn').disabled=false}}
+$('scanBtn').onclick=()=>loadNets(true);
+$('apList').onclick=e=>{const it=e.target.closest('.item');if(it){$('ssid').value=it.dataset.ssid;$('pass').focus()}};
+$('connBtn').onclick=async()=>{
+ const ssid=$('ssid').value.trim(),pass=$('pass').value;
+ if(!ssid){setMsg('wMsg','Enter or pick a network.','bad');return}
+ try{const r=await post('/api/wifi/connect',{ssid,pass});
+  if(!r.ok){setMsg('wMsg',r.msg,'bad');return}
+  connecting=true;setMsg('wMsg','Connecting to '+ssid+'…')}
+ catch(e){connecting=true;setMsg('wMsg','Connecting to '+ssid+'… (the hotspot may drop briefly; rejoin it if so)')}};
+$('wForget').onclick=async()=>{if(confirm('Forget the saved network? The setup hotspot will start.')){await post('/api/wifi/forget');setMsg('wMsg','Network forgotten.','ok')}};
+
+document.querySelectorAll('[data-cfg]').forEach(i=>i.onchange=async()=>{await post('/api/config',{key:i.dataset.cfg,value:i.checked})});
+async function loadProxy(first){
+ try{const r=await api('/api/proxy');
+   $('reqLog').innerHTML=r.log.length?r.log.map(l=>`<tr><td class="n">${l.url.replace(/</g,'&lt;')}</td><td class="r">${l.status===100?l.http:'err '+l.status}</td><td class="r meta">${l.ms} ms</td><td class="r meta">${Math.max(0,r.now-l.t)}s ago</td></tr>`).join(''):'<tr><td class="meta">None yet.</td></tr>';
+ }catch(e){}}
+setInterval(()=>{if($('settings').classList.contains('on'))loadProxy(false)},3000);
+$('timeBtn').onclick=async()=>{const r=await post('/api/time',{unix:Math.floor(Date.now()/1000),tz:-new Date().getTimezoneOffset()*60});setMsg('sMsg',r.ok?'Clock set.':r.msg,r.ok?'ok':'bad')};
+$('rebootBtn').onclick=async()=>{if(confirm('Restart the device?')){await post('/api/reboot');setMsg('sMsg','Restarting…')}};
+
+poll();pollOauth();
+</script>
+</body>
+</html>

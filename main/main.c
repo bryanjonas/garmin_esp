@@ -1,0 +1,914 @@
+/* ESP32 <-> Garmin Forerunner 935 bridge: BLE central, Multi-Link GFDI, activity file sync.
+ * Protocol knowledge derived from Gadgetbridge (AGPL-3.0). */
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <dirent.h>
+#include <unistd.h>
+#include "esp_log.h"
+#include "esp_spiffs.h"
+#include "esp_timer.h"
+#include "nvs_flash.h"
+#include "driver/uart.h"
+#include "mbedtls/base64.h"
+#include "nimble/nimble_port.h"
+#include "nimble/nimble_port_freertos.h"
+#include "host/ble_hs.h"
+#include "host/ble_store.h"
+#include "host/util/util.h"
+#include "services/gap/ble_svc_gap.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/queue.h"
+#include "gfdi.h"
+#include "app.h"
+#include "wifi_mgr.h"
+#include "webui.h"
+#include "pbhttp.h"
+
+#define TAG "gc"
+void ble_store_config_init(void);
+
+/* ---------------------------------------------------------------- config */
+static ble_addr_t target;            /* watch to bond with; set from the web UI / NVS */
+static bool have_target;
+static char target_str[18] = "";
+static bool need_pin;
+static uint32_t last_sync_unix;
+typedef struct { ble_addr_t a; char name[24]; int8_t rssi; int64_t seen_ms; bool garmin; } near_t;
+static near_t near_[8];
+static volatile uint32_t disc_count;
+static uint32_t unix_now(void);
+static uint32_t tz_offset;
+static void rescan(void);
+static void pbtx_on_status(const uint8_t *q, size_t qn);
+static int64_t last_rescan_ms;
+static const uint8_t CAPS[15] = {0xff,0xff,0x3f,0xef,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0x00,0x03};
+#define ML_CLIENT_ID 2ULL
+#define SVC_GFDI 1
+#define FSZ_MAX 2048
+static bool cfg_archive = false;     /* mark files archived on the watch after a verified download */
+static bool cfg_auto_dump = true;    /* dump new files over serial as base64 */
+static bool cfg_all_types = false;   /* also pull monitor/sleep/etc. */
+#define AUTO_SYNC_PERIOD_MS (10 * 60 * 1000)
+static int64_t auto_sync_at;         /* ms timestamp; 0 = none scheduled */
+static bool resync_pending;
+
+static void cfg_load(void)
+{
+    nvs_handle_t h; uint8_t v;
+    if (nvs_open("cfg", NVS_READONLY, &h) != ESP_OK) return;
+    if (nvs_get_u8(h, "archive", &v) == ESP_OK) cfg_archive = v;
+    if (nvs_get_u8(h, "alltypes", &v) == ESP_OK) cfg_all_types = v;
+    if (nvs_get_u8(h, "autodump", &v) == ESP_OK) cfg_auto_dump = v;
+    size_t l = sizeof target_str;
+    if (nvs_get_str(h, "target", target_str, &l) != ESP_OK) target_str[0] = 0;
+    uint32_t tz; if (nvs_get_u32(h, "tz", &tz) == ESP_OK) tz_offset = tz;
+    nvs_close(h);
+}
+static bool parse_addr(const char *s, ble_addr_t *a)
+{
+    unsigned b[6];
+    if (sscanf(s, "%x:%x:%x:%x:%x:%x", &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) != 6) return false;
+    for (int i = 0; i < 6; i++) a->val[5 - i] = b[i];
+    a->type = BLE_ADDR_RANDOM;
+    return true;
+}
+static void cfg_save_str(const char *key, const char *v)
+{
+    nvs_handle_t h;
+    if (nvs_open("cfg", NVS_READWRITE, &h) != ESP_OK) return;
+    nvs_set_str(h, key, v); nvs_commit(h); nvs_close(h);
+}
+static void cfg_save_u32(const char *key, uint32_t v)
+{
+    nvs_handle_t h;
+    if (nvs_open("cfg", NVS_READWRITE, &h) != ESP_OK) return;
+    nvs_set_u32(h, key, v); nvs_commit(h); nvs_close(h);
+}
+static void cfg_save(const char *key, bool val)
+{
+    nvs_handle_t h;
+    if (nvs_open("cfg", NVS_READWRITE, &h) != ESP_OK) return;
+    nvs_set_u8(h, key, val); nvs_commit(h); nvs_close(h);
+}
+
+/* ---------------------------------------------------------------- state */
+static uint8_t own_addr_type;
+static uint16_t conn_h = BLE_HS_CONN_HANDLE_NONE;
+static uint16_t mtu = 23;
+static uint16_t h_rx, h_tx;           /* ML notify / write value handles */
+static int gfdi_handle = -1;
+static bool init_done;
+
+typedef enum { EV_NOTIFY, EV_LINK_UP, EV_DISC, EV_CMD, EV_PBTX } ev_kind_t;
+typedef struct { uint8_t kind; uint16_t len; uint8_t d[512]; } ev_t;
+static QueueHandle_t evq;
+
+static int64_t time_base_us;
+static uint32_t time_base_unix;
+static bool time_set;
+
+/* ---------------------------------------------------------------- BLE write */
+static void ml_write(const uint8_t *data, size_t n)
+{
+    for (int tries = 0; tries < 200; tries++) {
+        int rc = ble_gattc_write_no_rsp_flat(conn_h, h_tx, data, n);
+        if (rc == 0) return;
+        if (rc == BLE_HS_ENOMEM || rc == BLE_HS_EBUSY) { vTaskDelay(pdMS_TO_TICKS(5)); continue; }
+        printf("ml_write rc=%d\n", rc);
+        return;
+    }
+    printf("ml_write gave up\n");
+}
+
+static void send_ml_ctl(uint8_t type, uint16_t svc, int arg, bool has_arg)
+{
+    uint8_t b[13] = {0, type};
+    for (int i = 0; i < 8; i++) b[2 + i] = (ML_CLIENT_ID >> (8 * i)) & 0xff;
+    if (type == 0 || type == 2) { b[10] = svc & 0xff; b[11] = svc >> 8; b[12] = has_arg ? arg : 0; }
+    ml_write(b, 13);
+}
+
+static void send_gfdi(const uint8_t *frame, size_t n)
+{
+    static uint8_t enc[1400];
+    if (gfdi_handle < 0 || n > 600) return;
+    size_t en = gfdi_cobs_encode(frame, n, enc);
+    size_t chunk = mtu - 3 - 1;
+    for (size_t off = 0; off < en; off += chunk) {
+        uint8_t pkt[520];
+        size_t c = en - off < chunk ? en - off : chunk;
+        pkt[0] = gfdi_handle;
+        memcpy(pkt + 1, enc + off, c);
+        ml_write(pkt, c + 1);
+    }
+}
+
+static void send_ack(uint16_t orig, uint8_t status)
+{
+    uint8_t b[16]; gfdi_msg_t m; gfdi_msg_begin(&m, b, sizeof b, GFDI_RESPONSE);
+    gfdi_put16(&m, orig); gfdi_put8(&m, status);
+    send_gfdi(b, gfdi_msg_finish(&m));
+}
+
+static void send_sysevent(uint8_t ev)
+{
+    uint8_t b[16]; gfdi_msg_t m; gfdi_msg_begin(&m, b, sizeof b, GFDI_SYSTEM_EVENT);
+    gfdi_put8(&m, ev); gfdi_put8(&m, 0);
+    send_gfdi(b, gfdi_msg_finish(&m));
+}
+
+/* ---------------------------------------------------------------- storage */
+static void storage_init(void)
+{
+    esp_vfs_spiffs_conf_t c = { .base_path = "/spiffs", .partition_label = "storage", .max_files = 4, .format_if_mount_failed = true };
+    esp_err_t r = esp_vfs_spiffs_register(&c);
+    size_t total = 0, used = 0;
+    if (r == ESP_OK) esp_spiffs_info("storage", &total, &used);
+    printf("STORAGE mount=%s total=%u used=%u\n", esp_err_to_name(r), (unsigned)total, (unsigned)used);
+}
+
+static void dump_file(const char *name)
+{
+    char path[64]; snprintf(path, sizeof path, "/spiffs/%s", name);
+    FILE *f = fopen(path, "rb");
+    if (!f) { printf("dump: cannot open %s\n", name); return; }
+    fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
+    printf("FILEBEGIN %s %ld\n", name, sz);
+    uint8_t in[96]; unsigned char out[140]; uint16_t crc = 0; size_t n;
+    while ((n = fread(in, 1, sizeof in, f)) > 0) {
+        size_t ol; mbedtls_base64_encode(out, sizeof out - 1, &ol, in, n); out[ol] = 0;
+        crc = gfdi_crc(crc, in, n);
+        printf("FB64 %s\n", out);
+    }
+    fclose(f);
+    printf("FILEEND %s crc=%04x\n", name, crc);
+}
+
+/* pull-based chunk read so the host can verify and retry: FDATA <name> <off> <len> <crc16> <b64> */
+static void get_chunk(const char *args)
+{
+    char name[40]; unsigned off = 0, len = 0;
+    if (sscanf(args, "%39s %u %u", name, &off, &len) != 3 || len == 0 || len > 192) { printf("FDATA_ERR bad args\n"); return; }
+    char path[64]; snprintf(path, sizeof path, "/spiffs/%s", name);
+    FILE *f = fopen(path, "rb");
+    if (!f) { printf("FDATA_ERR %s nofile\n", name); return; }
+    uint8_t in[192]; unsigned char out[280]; size_t ol = 0;
+    fseek(f, off, SEEK_SET); size_t n = fread(in, 1, len, f); fclose(f);
+    mbedtls_base64_encode(out, sizeof out - 1, &ol, in, n); out[ol] = 0;
+    printf("FDATA %s %u %u %04x %s\n", name, off, (unsigned)n, gfdi_crc(0, in, n), out);
+}
+
+static void list_files(void)
+{
+    DIR *d = opendir("/spiffs");
+    struct dirent *e;
+    while (d && (e = readdir(d))) {
+        char p[300]; struct stat st; snprintf(p, sizeof p, "/spiffs/%s", e->d_name);
+        if (stat(p, &st) == 0) printf("FILE %s %ld\n", e->d_name, (long)st.st_size);
+    }
+    if (d) closedir(d);
+    printf("LS_DONE\n");
+}
+
+static void remove_files(const char *which)
+{
+    DIR *d = opendir("/spiffs"); struct dirent *e; char names[64][40]; int n = 0;
+    while (d && (e = readdir(d)) && n < 64) if (!strcmp(which, "all") || !strcmp(which, e->d_name)) strlcpy(names[n++], e->d_name, 40);
+    if (d) closedir(d);
+    for (int i = 0; i < n; i++) { char p[64]; snprintf(p, sizeof p, "/spiffs/%s", names[i]); unlink(p); }
+    printf("RM %d files\n", n);
+}
+
+/* ---------------------------------------------------------------- file sync */
+typedef struct { uint16_t idx; uint8_t dtype, sub; uint32_t size, ts; } entry_t;
+static entry_t queue_[128];
+static int q_head, q_tail;
+static struct {
+    bool active, got_resp, is_dir;
+    entry_t e;
+    uint32_t size, off; uint16_t crc;
+    FILE *f; uint8_t *dir; char name[40];
+    int64_t last_ms;
+} cur;
+static bool sync_running;
+static int stat_ok, stat_fail, stat_skip;
+
+static int64_t now_ms(void) { return esp_timer_get_time() / 1000; }
+
+static bool wanted(uint8_t dtype, uint8_t sub)
+{
+    if (dtype != 128) return false;
+    if (sub == 4) return true;                     /* activity */
+    return cfg_all_types && (sub == 32 || sub == 49 || sub == 44 || sub == 41 || sub == 28 || sub == 15 || sub == 38);
+}
+
+static void entry_name(const entry_t *e, char *out, size_t n)
+{
+    char t = e->sub == 4 ? 'a' : e->sub == 32 ? 'm' : e->sub == 49 ? 's' : 'f';
+    snprintf(out, n, "%c_%08lx_%04x.fit", t, (unsigned long)e->ts, e->idx);
+}
+
+static void download_next(void);
+
+static void sync_finish(const char *why)
+{
+    if (cur.f) { fclose(cur.f); cur.f = NULL; }
+    free(cur.dir); cur.dir = NULL; cur.active = false;
+    if (sync_running) {
+        sync_running = false;
+        printf("SYNC_END %s ok=%d fail=%d skip=%d\n", why, stat_ok, stat_fail, stat_skip);
+        send_sysevent(SYSEV_SYNC_COMPLETE);
+        last_sync_unix = time_set ? unix_now() : 0;
+        auto_sync_at = now_ms() + (resync_pending ? 1000 : AUTO_SYNC_PERIOD_MS);
+        resync_pending = false;
+    }
+}
+
+static void request_download(uint16_t idx)
+{
+    uint8_t b[32]; gfdi_msg_t m; gfdi_msg_begin(&m, b, sizeof b, GFDI_DOWNLOAD_REQUEST);
+    gfdi_put16(&m, idx); gfdi_put32(&m, 0); gfdi_put8(&m, 1 /* NEW */); gfdi_put16(&m, 0); gfdi_put32(&m, 0); gfdi_put8(&m, 0);
+    send_gfdi(b, gfdi_msg_finish(&m));
+}
+
+static void file_done(bool ok)
+{
+    if (cur.f) { fclose(cur.f); cur.f = NULL; }
+    if (!cur.is_dir) {
+        char path[64]; snprintf(path, sizeof path, "/spiffs/%s", cur.name);
+        if (!ok) { unlink(path); stat_fail++; printf("FILE_FAIL %s\n", cur.name); }
+        else {
+            stat_ok++; printf("FILE_OK %s size=%lu crc=%04x\n", cur.name, (unsigned long)cur.size, cur.crc);
+            if (cfg_auto_dump) dump_file(cur.name);
+            if (cfg_archive) {
+                uint8_t b[16]; gfdi_msg_t m; gfdi_msg_begin(&m, b, sizeof b, GFDI_SET_FILE_FLAG);
+                gfdi_put16(&m, cur.e.idx); gfdi_put8(&m, 0x10);
+                send_gfdi(b, gfdi_msg_finish(&m));
+            }
+        }
+    }
+    cur.active = false;
+    download_next();
+}
+
+static void download_next(void)
+{
+    while (q_head != q_tail) {
+        entry_t e = queue_[q_head++ % 128];
+        char name[40]; entry_name(&e, name, sizeof name);
+        char path[64]; snprintf(path, sizeof path, "/spiffs/%s", name);
+        struct stat st;
+        if (stat(path, &st) == 0 && (uint32_t)st.st_size == e.size) { stat_skip++; printf("SKIP_HAVE %s\n", name); continue; }
+        memset(&cur, 0, sizeof cur);
+        cur.active = true; cur.e = e; cur.is_dir = false; strlcpy(cur.name, name, sizeof cur.name); cur.last_ms = now_ms();
+        printf("DOWNLOAD idx=%u %s size=%lu\n", e.idx, name, (unsigned long)e.size);
+        request_download(e.idx);
+        return;
+    }
+    sync_finish("done");
+}
+
+static void start_sync(void)
+{
+    if (sync_running || !init_done) { printf("sync: %s\n", sync_running ? "already running" : "not initialised"); return; }
+    sync_running = true; q_head = q_tail = 0; stat_ok = stat_fail = stat_skip = 0;
+    memset(&cur, 0, sizeof cur);
+    cur.active = true; cur.is_dir = true; cur.last_ms = now_ms(); strcpy(cur.name, "DIRECTORY");
+    printf("SYNC_START\n");
+    request_download(0);
+}
+
+static void parse_directory(const uint8_t *d, size_t n)
+{
+    printf("DIRECTORY %u bytes, %u entries\n", (unsigned)n, (unsigned)(n / 16));
+    for (size_t i = 0; i + 16 <= n; i += 16) {
+        entry_t e = { .idx = rd16(d + i), .dtype = d[i + 2], .sub = d[i + 3], .size = rd32(d + i + 8), .ts = rd32(d + i + 12) };
+        uint16_t number = rd16(d + i + 4); uint8_t sflags = d[i + 6], fflags = d[i + 7];
+        bool w = wanted(e.dtype, e.sub);
+        printf("DIRENT idx=%u type=%u/%u num=%u sflags=0x%02x fflags=0x%02x size=%lu ts=%lu%s\n", e.idx, e.dtype, e.sub, number, sflags, fflags,
+               (unsigned long)e.size, (unsigned long)e.ts, w ? " *" : "");
+        if (w && q_tail - q_head < 128) queue_[q_tail++ % 128] = e;
+    }
+}
+
+static void on_download_response(const uint8_t *p, size_t n)
+{
+    /* p: status, dlstatus, size(4) */
+    if (!cur.active) return;
+    if (n < 2 || p[0] != ST_ACK || p[1] != 0 || n < 6) { printf("DOWNLOAD_REFUSED %s status=%d dl=%d\n", cur.name, n ? p[0] : -1, n > 1 ? p[1] : -1); file_done(false); return; }
+    cur.size = rd32(p + 2); cur.off = 0; cur.crc = 0; cur.got_resp = true; cur.last_ms = now_ms();
+    if (cur.is_dir) { cur.dir = malloc(cur.size ? cur.size : 1); if (!cur.dir) { sync_finish("oom"); return; } }
+    else {
+        char path[64]; snprintf(path, sizeof path, "/spiffs/%s", cur.name);
+        cur.f = fopen(path, "wb");
+        if (!cur.f) { printf("fopen failed %s\n", path); file_done(false); return; }
+    }
+    if (cur.size == 0) {
+        if (cur.is_dir) { parse_directory(cur.dir, 0); cur.active = false; free(cur.dir); cur.dir = NULL; download_next(); }
+        else file_done(true);
+    }
+}
+
+static void on_chunk(const uint8_t *p, size_t n)
+{
+    if (!cur.active || !cur.got_resp || n < 7) { printf("stray chunk\n"); return; }
+    uint16_t crc = rd16(p + 1); uint32_t off = rd32(p + 3); const uint8_t *d = p + 7; size_t dl = n - 7;
+    uint8_t status = 0; /* transfer status: OK */
+    uint16_t calc = gfdi_crc(cur.crc, d, dl);
+    if (off != cur.off) { printf("CHUNK offset mismatch got=%lu want=%lu\n", (unsigned long)off, (unsigned long)cur.off); status = 4; }
+    else if (calc != crc) { printf("CHUNK crc mismatch off=%lu got=%04x calc=%04x\n", (unsigned long)off, crc, calc); status = 3; }
+    else if (cur.off + dl > cur.size) { printf("CHUNK overflows file\n"); status = 2; }
+    if (status) {
+        uint8_t b[24]; gfdi_msg_t m; gfdi_msg_begin(&m, b, sizeof b, GFDI_RESPONSE);
+        gfdi_put16(&m, GFDI_FILE_TRANSFER_DATA); gfdi_put8(&m, ST_ACK); gfdi_put8(&m, status); gfdi_put32(&m, cur.off);
+        send_gfdi(b, gfdi_msg_finish(&m));
+        file_done(false);
+        return;
+    }
+    cur.crc = calc;
+    if (cur.is_dir) memcpy(cur.dir + cur.off, d, dl);
+    else if (fwrite(d, 1, dl, cur.f) != dl) { printf("fwrite failed (storage full?)\n"); status = 2; }
+    cur.off += dl; cur.last_ms = now_ms();
+    uint8_t b[24]; gfdi_msg_t m; gfdi_msg_begin(&m, b, sizeof b, GFDI_RESPONSE);
+    gfdi_put16(&m, GFDI_FILE_TRANSFER_DATA); gfdi_put8(&m, ST_ACK); gfdi_put8(&m, status); gfdi_put32(&m, cur.off);
+    send_gfdi(b, gfdi_msg_finish(&m));
+    if (status) { file_done(false); return; }
+    if (cur.off >= cur.size) {
+        if (cur.is_dir) { parse_directory(cur.dir, cur.size); free(cur.dir); cur.dir = NULL; cur.active = false; download_next(); }
+        else file_done(true);
+    }
+}
+
+/* ---------------------------------------------------------------- GFDI dispatch */
+static uint32_t unix_now(void)
+{
+    return time_base_unix + (uint32_t)((esp_timer_get_time() - time_base_us) / 1000000);
+}
+
+static void send_device_info_reply(uint16_t incoming_proto)
+{
+    uint8_t b[160]; gfdi_msg_t m; gfdi_msg_begin(&m, b, sizeof b, GFDI_RESPONSE);
+    gfdi_put16(&m, GFDI_DEVICE_INFORMATION); gfdi_put8(&m, ST_ACK);
+    gfdi_put16(&m, 150); gfdi_put16(&m, 0xffff); gfdi_put32(&m, 0xffffffff);
+    gfdi_put16(&m, 7791); gfdi_put16(&m, 0xffff);
+    gfdi_putstr(&m, "esp-garmin"); gfdi_putstr(&m, "Espressif"); gfdi_putstr(&m, "esp32");
+    gfdi_put8(&m, incoming_proto / 100 == 1 ? 1 : 0);
+    send_gfdi(b, gfdi_msg_finish(&m));
+}
+
+static void after_init(void)
+{
+    if (init_done) return;
+    init_done = true;
+    printf("INIT_DONE\n");
+    auto_sync_at = now_ms() + 3000;
+    uint8_t b[16]; gfdi_msg_t m; gfdi_msg_begin(&m, b, sizeof b, GFDI_SUPPORTED_FILE_TYPES);
+    send_gfdi(b, gfdi_msg_finish(&m));
+    send_sysevent(SYSEV_SYNC_READY);
+}
+
+static void on_response(const uint8_t *p, size_t n)
+{
+    if (n < 3) return;
+    uint16_t orig = rd16(p); const uint8_t *q = p + 2; size_t qn = n - 2;
+    switch (orig) {
+    case GFDI_DOWNLOAD_REQUEST: on_download_response(q, qn); break;
+    case GFDI_SUPPORTED_FILE_TYPES:
+        printf("SUPPORTED_TYPES status=%d count=%d\n", q[0], qn > 1 ? q[1] : -1);
+        break;
+    case GFDI_PROTOBUF_RESPONSE: pbtx_on_status(q, qn); break;
+    case GFDI_SET_FILE_FLAG: printf("SET_FILE_FLAG resp status=%d applied=%d\n", q[0], qn > 1 ? q[1] : -1); break;
+    default: printf("RESPONSE to %u status=%d\n", orig, q[0]); break;
+    }
+}
+
+/* ---------------------------------------------------------------- protobuf transport (GFDI 5043/5044) */
+#define PB_MAX 6144
+static struct { bool active; uint16_t req; uint32_t total, got; uint8_t *buf; } pbrx;
+
+static void send_pb_status(uint16_t req, uint32_t off)
+{
+    uint8_t b[24]; gfdi_msg_t m; gfdi_msg_begin(&m, b, sizeof b, GFDI_RESPONSE);
+    gfdi_put16(&m, GFDI_PROTOBUF_REQUEST); gfdi_put8(&m, ST_ACK); gfdi_put16(&m, req); gfdi_put32(&m, off); gfdi_put8(&m, 0); gfdi_put8(&m, 0);
+    send_gfdi(b, gfdi_msg_finish(&m));
+}
+
+static void pb_complete(uint16_t req, const uint8_t *d, size_t n)
+{
+    printf("PB req=%u len=%u hex=", req, (unsigned)n);
+    for (size_t i = 0; i < n && i < 480; i++) printf("%02x", d[i]);
+    printf("%s\n", n > 480 ? "..." : "");
+    pbhttp_handle(req, d, n);
+}
+
+static void on_protobuf(const uint8_t *p, size_t n)
+{
+    if (n < 14) { send_ack(GFDI_PROTOBUF_REQUEST, ST_ACK); return; }
+    uint16_t req = rd16(p); uint32_t off = rd32(p + 2), total = rd32(p + 6), clen = rd32(p + 10);
+    const uint8_t *d = p + 14; if (clen > n - 14) clen = n - 14;
+    if (off == 0 && clen == total) { send_ack(GFDI_PROTOBUF_REQUEST, ST_ACK); pb_complete(req, d, clen); return; }
+    /* chunked */
+    if (off == 0) { free(pbrx.buf); pbrx.buf = total <= PB_MAX ? malloc(total) : NULL; pbrx.active = pbrx.buf != NULL; pbrx.req = req; pbrx.total = total; pbrx.got = 0; }
+    if (!pbrx.active || pbrx.req != req || off != pbrx.got || off + clen > pbrx.total) {
+        uint8_t b[24]; gfdi_msg_t m; gfdi_msg_begin(&m, b, sizeof b, GFDI_RESPONSE);
+        gfdi_put16(&m, GFDI_PROTOBUF_REQUEST); gfdi_put8(&m, ST_ACK); gfdi_put16(&m, req); gfdi_put32(&m, off); gfdi_put8(&m, 1); gfdi_put8(&m, 102);
+        send_gfdi(b, gfdi_msg_finish(&m));
+        return;
+    }
+    memcpy(pbrx.buf + off, d, clen); pbrx.got += clen;
+    send_pb_status(req, off);
+    if (pbrx.got == pbrx.total) { pb_complete(req, pbrx.buf, pbrx.total); free(pbrx.buf); pbrx.buf = NULL; pbrx.active = false; }
+}
+
+/* ---- protobuf responses to the watch: sent in 375-byte chunks, next chunk after the watch's status */
+#define PB_CHUNK 375
+typedef struct { uint16_t req; uint8_t *buf; uint32_t total; } pbtx_item_t;
+static struct { bool active; pbtx_item_t it; uint32_t off; int64_t last_ms; } pbtx;
+static pbtx_item_t pbq[4]; static int pbq_n;
+
+static void pbtx_chunk(void)
+{
+    uint32_t len = pbtx.it.total - pbtx.off; if (len > PB_CHUNK) len = PB_CHUNK;
+    uint8_t b[PB_CHUNK + 24]; gfdi_msg_t m; gfdi_msg_begin(&m, b, sizeof b, GFDI_PROTOBUF_RESPONSE);
+    gfdi_put16(&m, pbtx.it.req); gfdi_put32(&m, pbtx.off); gfdi_put32(&m, pbtx.it.total); gfdi_put32(&m, len);
+    gfdi_putbytes(&m, pbtx.it.buf + pbtx.off, len);
+    pbtx.last_ms = now_ms();
+    send_gfdi(b, gfdi_msg_finish(&m));
+}
+static void pbtx_start_next(void)
+{
+    if (pbtx.active || pbq_n == 0) return;
+    pbtx.it = pbq[0]; memmove(pbq, pbq + 1, (--pbq_n) * sizeof pbq[0]);
+    pbtx.active = true; pbtx.off = 0;
+    printf("PBTX start req=%u total=%lu\n", pbtx.it.req, (unsigned long)pbtx.it.total);
+    pbtx_chunk();
+}
+static void pbtx_done(const char *why)
+{
+    printf("PBTX end req=%u %s\n", pbtx.it.req, why);
+    free(pbtx.it.buf); pbtx.active = false;
+    pbtx_start_next();
+}
+static void pbtx_on_status(const uint8_t *q, size_t qn)   /* RESPONSE to 5044: status, reqId, offset, chunkStatus, code */
+{
+    if (qn < 9 || !pbtx.active) return;
+    uint16_t req = rd16(q + 1); uint32_t off = rd32(q + 3);
+    if (q[0] != ST_ACK || q[7] != 0 || q[8] != 0 || req != pbtx.it.req) { printf("PBTX status problem st=%u chunk=%u code=%u\n", q[0], q[7], q[8]); if (req == pbtx.it.req) pbtx_done("aborted"); return; }
+    if (pbtx.it.total <= off + PB_CHUNK) { pbtx_done("complete"); return; }
+    pbtx.off = off + PB_CHUNK; pbtx_chunk();
+}
+void gfdi_send_pb_response(uint16_t req, uint8_t *buf, size_t len)
+{
+    if (req >= 0xFF00) {                       /* self-test: dump instead of transmitting */
+        printf("PBTEST_RESPONSE %u ", (unsigned)len);
+        for (size_t i = 0; i < len; i++) printf("%02x", buf[i]);
+        printf("\n"); free(buf); return;
+    }
+    pbtx_item_t it = { req, buf, len };
+    ev_t e; e.kind = EV_PBTX; e.len = sizeof it; memcpy(e.d, &it, sizeof it);
+    if (xQueueSend(evq, &e, pdMS_TO_TICKS(2000)) != pdTRUE) free(buf);
+}
+
+static void on_frame(const uint8_t *frame, size_t len, void *ctx)
+{
+    const uint8_t *p; size_t n;
+    int type = gfdi_parse(frame, len, &p, &n);
+    if (type < 0) { printf("GFDI bad frame len=%u\n", (unsigned)len); return; }
+    switch (type) {
+    case GFDI_RESPONSE: on_response(p, n); break;
+    case GFDI_FILE_TRANSFER_DATA: on_chunk(p, n); break;
+    case GFDI_DEVICE_INFORMATION: {
+        uint16_t proto = n >= 2 ? rd16(p) : 0;
+        printf("DEVINFO proto=%u product=%u sw=%u maxpkt=%u\n", proto, n >= 4 ? rd16(p + 2) : 0, n >= 10 ? rd16(p + 8) : 0, n >= 12 ? rd16(p + 10) : 0);
+        send_ack(type, ST_ACK);
+        send_device_info_reply(proto);
+        break;
+    }
+    case GFDI_CONFIGURATION: {
+        printf("CONFIG from watch, %d cap bytes\n", n ? p[0] : 0);
+        send_ack(type, ST_ACK);
+        uint8_t b[40]; gfdi_msg_t m; gfdi_msg_begin(&m, b, sizeof b, GFDI_CONFIGURATION);
+        gfdi_put8(&m, sizeof CAPS); gfdi_putbytes(&m, CAPS, sizeof CAPS);
+        send_gfdi(b, gfdi_msg_finish(&m));
+        after_init();
+        break;
+    }
+    case GFDI_CURRENT_TIME_REQUEST: {
+        uint32_t ref = n >= 4 ? rd32(p) : 0;
+        printf("TIME_REQUEST ref=%lu time_set=%d\n", (unsigned long)ref, time_set);
+        if (!time_set) { send_ack(type, ST_UNSUPPORTED); break; }
+        uint8_t b[48]; gfdi_msg_t m; gfdi_msg_begin(&m, b, sizeof b, GFDI_RESPONSE);
+        gfdi_put16(&m, type); gfdi_put8(&m, ST_ACK); gfdi_put32(&m, ref);
+        gfdi_put32(&m, unix_now() - GARMIN_EPOCH); gfdi_put32(&m, tz_offset); gfdi_put32(&m, 0); gfdi_put32(&m, 0);
+        send_gfdi(b, gfdi_msg_finish(&m));
+        break;
+    }
+    case GFDI_SYNCHRONIZATION:
+        printf("SYNCHRONIZATION from watch\n");
+        send_ack(type, ST_ACK);
+        start_sync();
+        break;
+    case GFDI_FILE_AVAILABLE: {
+        send_ack(type, ST_ACK);
+        if (n >= 16) {
+            entry_t e = { .idx = rd16(p), .dtype = p[2], .sub = p[3], .size = rd32(p + 8), .ts = rd32(p + 12) };
+            printf("FILE_AVAILABLE idx=%u type=%u/%u size=%lu\n", e.idx, e.dtype, e.sub, (unsigned long)e.size);
+            if (wanted(e.dtype, e.sub)) { if (sync_running) resync_pending = true; else auto_sync_at = now_ms() + 1000; }
+        }
+        break;
+    }
+    case GFDI_PROTOBUF_REQUEST: on_protobuf(p, n); break;
+    case GFDI_BATTERY_STATUS:
+        send_ack(type, ST_ACK);
+        break;
+    default:
+        printf("GFDI unhandled type %d (%u bytes) -> UNSUPPORTED\n", type, (unsigned)n);
+        send_ack(type, ST_UNSUPPORTED);
+        break;
+    }
+}
+
+static uint8_t dec_buf[2048], dec_tmp[2048];
+static gfdi_decoder_t decoder;
+
+static void on_ml_packet(const uint8_t *d, size_t n)
+{
+    if (n < 1) return;
+    if (d[0] == 0) { /* handle management */
+        if (n < 10) return;
+        uint8_t type = d[1];
+        switch (type) {
+        case 1: { /* REGISTER_ML_RESP: service u16, status u8, handle u8, reliable u8 */
+            uint16_t svc = rd16(d + 10); uint8_t st = d[12], h = d[13], rel = n > 14 ? d[14] : 0;
+            printf("ML register resp svc=%u status=%u handle=%u reliable=%u\n", svc, st, h, rel);
+            if (svc == SVC_GFDI && st == 0) { gfdi_handle = h; gfdi_decoder_reset(&decoder); printf("GFDI_READY\n"); }
+            break;
+        }
+        case 6: /* CLOSE_ALL_RESP */
+            printf("ML close-all resp, registering GFDI\n");
+            send_ml_ctl(0, SVC_GFDI, 0, true);
+            break;
+        case 3: printf("ML close handle resp svc=%u\n", rd16(d + 10)); break;
+        default: printf("ML ctl type=%u\n", type); break;
+        }
+        return;
+    }
+    if (d[0] == gfdi_handle) gfdi_decoder_feed(&decoder, d + 1, n - 1);
+    else printf("ML data for unknown handle 0x%02x (%u bytes)\n", d[0], (unsigned)n);
+}
+
+static void reset_link_state(void)
+{
+    gfdi_handle = -1; init_done = false; auto_sync_at = 0; resync_pending = false;
+    if (pbtx.active) { free(pbtx.it.buf); pbtx.active = false; }
+    while (pbq_n > 0) free(pbq[--pbq_n].buf);
+    if (cur.f) { fclose(cur.f); cur.f = NULL; }
+    if (cur.active && !cur.is_dir && cur.name[0]) { char p[64]; snprintf(p, sizeof p, "/spiffs/%s", cur.name); unlink(p); }
+    free(cur.dir); memset(&cur, 0, sizeof cur);
+    sync_running = false; q_head = q_tail = 0;
+    gfdi_decoder_reset(&decoder);
+}
+
+static void handle_cmd(char *line)
+{
+    if (!strcmp(line, "sync")) start_sync();
+    else if (!strcmp(line, "ls")) list_files();
+    else if (!strncmp(line, "dump ", 5)) dump_file(line + 5);
+    else if (!strncmp(line, "get ", 4)) get_chunk(line + 4);
+    else if (!strncmp(line, "rm ", 3)) remove_files(line + 3);
+    else if (!strncmp(line, "archive ", 8)) { cfg_archive = atoi(line + 8); cfg_save("archive", cfg_archive); printf("archive=%d\n", cfg_archive); }
+    else if (!strncmp(line, "alltypes ", 9)) { cfg_all_types = atoi(line + 9); cfg_save("alltypes", cfg_all_types); printf("alltypes=%d\n", cfg_all_types); }
+    else if (!strncmp(line, "autodump ", 9)) { cfg_auto_dump = atoi(line + 9); cfg_save("autodump", cfg_auto_dump); printf("autodump=%d\n", cfg_auto_dump); }
+    else if (!strcmp(line, "status")) printf("STATUS conn=%d mtu=%u gfdi=%d init=%d sync=%d heap=%lu\n", conn_h != BLE_HS_CONN_HANDLE_NONE, mtu, gfdi_handle, init_done, sync_running, (unsigned long)esp_get_free_heap_size());
+}
+
+static void gfdi_task(void *arg)
+{
+    static ev_t ev;
+    gfdi_decoder_init(&decoder, dec_buf, dec_tmp, sizeof dec_buf, on_frame, NULL);
+    for (;;) {
+        if (xQueueReceive(evq, &ev, pdMS_TO_TICKS(500)) != pdTRUE) {
+            if (conn_h == BLE_HS_CONN_HANDLE_NONE && now_ms() - last_rescan_ms > 15000) rescan();
+            if (pbtx.active && now_ms() - pbtx.last_ms > 10000) pbtx_done("timeout");
+            if (auto_sync_at && init_done && !sync_running && now_ms() >= auto_sync_at) { auto_sync_at = 0; printf("AUTO_SYNC\n"); start_sync(); }
+            if (cur.active && now_ms() - cur.last_ms > 30000) { printf("SYNC_TIMEOUT %s\n", cur.name); if (cur.is_dir) sync_finish("timeout"); else file_done(false); }
+            continue;
+        }
+        switch (ev.kind) {
+        case EV_NOTIFY: on_ml_packet(ev.d, ev.len); break;
+        case EV_LINK_UP: printf("LINK_UP sending close-all\n"); send_ml_ctl(5, 0, 0, false); break;
+        case EV_DISC: reset_link_state(); break;
+        case EV_PBTX: { pbtx_item_t it; memcpy(&it, ev.d, sizeof it);
+            if (gfdi_handle < 0) { free(it.buf); break; }
+            if (pbq_n < 4) { pbq[pbq_n++] = it; pbtx_start_next(); } else free(it.buf);
+            break; }
+        case EV_CMD: ev.d[ev.len] = 0; handle_cmd((char *)ev.d); break;
+        }
+    }
+}
+
+static void post(ev_kind_t k, const void *d, size_t n)
+{
+    ev_t t; t.kind = k; t.len = n > 511 ? 511 : n;
+    if (n) memcpy(t.d, d, t.len);
+    xQueueSend(evq, &t, pdMS_TO_TICKS(1000));
+}
+
+/* ---------------------------------------------------------------- BLE link */
+#define MAX_SVC 12
+static struct { uint16_t s, e; } svcs[MAX_SVC];
+static int nsvc, cur_svc;
+static bool have_rx, have_tx;
+static int gap_event(struct ble_gap_event *ev, void *arg);
+
+static int cccd_cb(uint16_t ch, const struct ble_gatt_error *e, struct ble_gatt_attr *a, void *arg)
+{
+    printf("CCCD write status=%d\n", e->status);
+    if (e->status == 0) post(EV_LINK_UP, NULL, 0);
+    return 0;
+}
+
+static void disc_next_chrs(uint16_t ch);
+static int chr_cb(uint16_t ch, const struct ble_gatt_error *e, const struct ble_gatt_chr *c, void *arg)
+{
+    if (e->status == 0) {
+        char s[BLE_UUID_STR_LEN]; ble_uuid_to_str(&c->uuid.u, s);
+        if (!strcmp(s, "6a4e2810-667b-11e3-949a-0800200c9a66")) { h_rx = c->val_handle; have_rx = true; }
+        if (!strcmp(s, "6a4e2820-667b-11e3-949a-0800200c9a66")) { h_tx = c->val_handle; have_tx = true; }
+    } else if (e->status == BLE_HS_EDONE) { cur_svc++; disc_next_chrs(ch); }
+    return 0;
+}
+static void disc_next_chrs(uint16_t ch)
+{
+    if (cur_svc >= nsvc) {
+        printf("GATT_DONE rx=%u tx=%u\n", h_rx, h_tx);
+        if (have_rx && have_tx) { uint8_t on[2] = {1, 0}; ble_gattc_write_flat(ch, h_rx + 1, on, 2, cccd_cb, NULL); }
+        return;
+    }
+    ble_gattc_disc_all_chrs(ch, svcs[cur_svc].s, svcs[cur_svc].e, chr_cb, NULL);
+}
+static int svc_cb(uint16_t ch, const struct ble_gatt_error *e, const struct ble_gatt_svc *s, void *arg)
+{
+    if (e->status == 0) { if (nsvc < MAX_SVC) { svcs[nsvc].s = s->start_handle; svcs[nsvc].e = s->end_handle; nsvc++; } }
+    else if (e->status == BLE_HS_EDONE) { cur_svc = 0; disc_next_chrs(ch); }
+    return 0;
+}
+
+static void start_scan(void)
+{
+    struct ble_gap_disc_params p = { .passive = 0, .filter_duplicates = 1 };
+    ble_gap_disc(own_addr_type, BLE_HS_FOREVER, &p, gap_event, NULL);
+}
+
+static void rescan(void)
+{
+    /* controller-side duplicate filtering hides devices already seen: restart the scan to see them again */
+    if (conn_h != BLE_HS_CONN_HANDLE_NONE || !ble_hs_synced()) return;
+    last_rescan_ms = now_ms();
+    if (ble_gap_disc_active()) ble_gap_disc_cancel();
+    start_scan();
+}
+
+static int gap_event(struct ble_gap_event *ev, void *arg)
+{
+    switch (ev->type) {
+    case BLE_GAP_EVENT_DISC: {
+        disc_count++;
+        struct ble_hs_adv_fields f;
+        if (ble_hs_adv_parse_fields(&f, ev->disc.data, ev->disc.length_data) == 0) {
+            char name[24] = "";
+            if (f.name && f.name_len) { int n = f.name_len < 23 ? f.name_len : 23; memcpy(name, f.name, n); name[n] = 0; }
+            bool garmin = (f.mfg_data_len >= 2 && f.mfg_data[0] == 0x87 && f.mfg_data[1] == 0x00) || strcasestr(name, "garmin") || strcasestr(name, "forerunner");
+            int slot = -1, oldest = 0;
+            for (int i = 0; i < 8; i++) {
+                if (memcmp(near_[i].a.val, ev->disc.addr.val, 6) == 0 && near_[i].seen_ms) { slot = i; break; }
+                if (near_[i].seen_ms < near_[oldest].seen_ms) oldest = i;
+            }
+            if (slot < 0 && garmin) slot = oldest;
+            if (slot >= 0) {
+                near_[slot].a = ev->disc.addr; near_[slot].rssi = ev->disc.rssi; near_[slot].seen_ms = now_ms(); near_[slot].garmin = garmin;
+                if (name[0]) strlcpy(near_[slot].name, name, sizeof near_[slot].name);
+            }
+        }
+        if (have_target && memcmp(ev->disc.addr.val, target.val, 6) == 0) {
+            printf("FOUND target rssi=%d\n", ev->disc.rssi);
+            ble_gap_disc_cancel();
+            int rc = ble_gap_connect(own_addr_type, &ev->disc.addr, 10000, NULL, gap_event, NULL);
+            if (rc) { printf("connect rc=%d\n", rc); start_scan(); }
+        }
+        break;
+    }
+    case BLE_GAP_EVENT_CONNECT:
+        printf("CONNECT status=%d\n", ev->connect.status);
+        if (ev->connect.status == 0) {
+            conn_h = ev->connect.conn_handle; mtu = 23; have_rx = have_tx = false;
+            printf("security_initiate rc=%d\n", ble_gap_security_initiate(conn_h));
+        } else start_scan();
+        break;
+    case BLE_GAP_EVENT_DISCONNECT:
+        printf("DISCONNECT reason=%d (0x%x)\n", ev->disconnect.reason, ev->disconnect.reason);
+        conn_h = BLE_HS_CONN_HANDLE_NONE; need_pin = false;
+        post(EV_DISC, NULL, 0);
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        start_scan();
+        break;
+    case BLE_GAP_EVENT_PASSKEY_ACTION:
+        printf("PASSKEY_ACTION action=%d\n", ev->passkey.params.action);
+        if (ev->passkey.params.action == BLE_SM_IOACT_INPUT) { need_pin = true; printf("NEED_PIN\n"); }
+        break;
+    case BLE_GAP_EVENT_ENC_CHANGE:
+        printf("ENC_CHANGE status=%d\n", ev->enc_change.status); need_pin = false;
+        if (ev->enc_change.status == 0) {
+            struct ble_gap_conn_desc d; ble_gap_conn_find(ev->enc_change.conn_handle, &d);
+            printf("encrypted=%d authenticated=%d bonded=%d\n", d.sec_state.encrypted, d.sec_state.authenticated, d.sec_state.bonded);
+            ble_gattc_exchange_mtu(ev->enc_change.conn_handle, NULL, NULL);
+        }
+        break;
+    case BLE_GAP_EVENT_MTU:
+        mtu = ev->mtu.value; printf("MTU %d\n", mtu);
+        nsvc = 0; ble_gattc_disc_all_svcs(ev->mtu.conn_handle, svc_cb, NULL);
+        break;
+    case BLE_GAP_EVENT_NOTIFY_RX: {
+        if (ev->notify_rx.attr_handle != h_rx) break;
+        uint8_t buf[512]; uint16_t n = OS_MBUF_PKTLEN(ev->notify_rx.om);
+        if (n > sizeof buf) n = sizeof buf;
+        os_mbuf_copydata(ev->notify_rx.om, 0, n, buf);
+        post(EV_NOTIFY, buf, n);
+        break;
+    }
+    case BLE_GAP_EVENT_REPEAT_PAIRING: {
+        struct ble_gap_conn_desc d; ble_gap_conn_find(ev->repeat_pairing.conn_handle, &d);
+        ble_store_util_delete_peer(&d.peer_id_addr);
+        return BLE_GAP_REPEAT_PAIRING_RETRY;
+    }
+    default: break;
+    }
+    return 0;
+}
+
+static void on_sync(void)
+{
+    ble_hs_id_infer_auto(0, &own_addr_type);
+    printf("SYNCED scanning for target\n");
+    start_scan();
+}
+static void host_task(void *p) { nimble_port_run(); nimble_port_freertos_deinit(); }
+
+/* ---------------------------------------------------------------- serial commands */
+static void cmd_task(void *p)
+{
+    char line[96]; int n = 0;
+    for (;;) {
+        uint8_t c;
+        if (uart_read_bytes(UART_NUM_0, &c, 1, portMAX_DELAY) != 1) continue;
+        if (c != '\n' && c != '\r') { if (n < 95) line[n++] = c; continue; }
+        line[n] = 0; n = 0;
+        if (!strncmp(line, "pin ", 4) && conn_h != BLE_HS_CONN_HANDLE_NONE) {
+            struct ble_sm_io io = { .action = BLE_SM_IOACT_INPUT, .passkey = strtoul(line + 4, NULL, 10) };
+            printf("inject pin rc=%d\n", ble_sm_inject_io(conn_h, &io));
+        } else if (!strcmp(line, "unbond")) { ble_store_clear(); printf("bonds cleared\n"); }
+        else if (!strcmp(line, "disc") && conn_h != BLE_HS_CONN_HANDLE_NONE) ble_gap_terminate(conn_h, BLE_ERR_REM_USER_CONN_TERM);
+        else if (!strncmp(line, "pbtest ", 7)) { char u[200]; sscanf(line + 7, "%199s", u); pbhttp_selftest(u, strstr(line, " post") != NULL); }
+        else if (!strncmp(line, "oauthtest ", 10)) { char e[80]; printf("oauthtest %s\n", pbhttp_oauth_submit(line + 10, e, sizeof e) ? "sent" : e); }
+        else if (!strcmp(line, "near")) { app_near_t n[8]; int c = app_nearby(n, 8); for (int i = 0; i < c; i++) printf("NEAR %s '%s' rssi=%d age=%us\n", n[i].addr, n[i].name, n[i].rssi, (unsigned)n[i].age_s); printf("NEAR_DONE %d disc_events=%lu\n", c, (unsigned long)disc_count); }
+        else if (!strncmp(line, "target ", 7)) printf("target %s\n", app_set_target(line + 7) ? "ok" : "invalid");
+        else if (!strncmp(line, "wifi ", 5)) wifi_mgr_serial(line + 5);
+        else if (!strncmp(line, "time ", 5)) {
+            unsigned long u = 0; long tz = 0; sscanf(line + 5, "%lu %ld", &u, &tz);
+            app_set_time(u, tz, true);
+        } else if (line[0]) post(EV_CMD, line, strlen(line));
+    }
+}
+
+/* ---------------------------------------------------------------- app.h API */
+void app_get_status(app_status_t *s)
+{
+    memset(s, 0, sizeof *s);
+    s->ble_connected = conn_h != BLE_HS_CONN_HANDLE_NONE; s->gfdi_ready = gfdi_handle >= 0; s->init_done = init_done;
+    s->sync_running = sync_running; s->need_pin = need_pin; s->have_target = have_target; s->mtu = mtu;
+    s->stat_ok = stat_ok; s->stat_fail = stat_fail; s->stat_skip = stat_skip;
+    if (cur.active) { strlcpy(s->cur_file, cur.name, sizeof s->cur_file); s->cur_off = cur.off; s->cur_size = cur.size; }
+    s->last_sync_unix = last_sync_unix;
+    s->cfg_archive = cfg_archive; s->cfg_all_types = cfg_all_types; s->cfg_auto_dump = cfg_auto_dump;
+    strlcpy(s->target, target_str, sizeof s->target);
+    s->time_set = time_set; s->unix_now = time_set ? unix_now() : 0; s->tz_offset = tz_offset;
+}
+void app_command(const char *cmd) { post(EV_CMD, cmd, strlen(cmd)); }
+void app_enter_pin(uint32_t pin)
+{
+    if (conn_h == BLE_HS_CONN_HANDLE_NONE) return;
+    struct ble_sm_io io = { .action = BLE_SM_IOACT_INPUT, .passkey = pin };
+    printf("inject pin rc=%d\n", ble_sm_inject_io(conn_h, &io));
+}
+void app_disconnect(void) { if (conn_h != BLE_HS_CONN_HANDLE_NONE) ble_gap_terminate(conn_h, BLE_ERR_REM_USER_CONN_TERM); }
+void app_unbond(void) { ble_store_clear(); printf("bonds cleared\n"); }
+void app_set_config(const char *key, bool v)
+{
+    if (!strcmp(key, "archive")) cfg_archive = v;
+    else if (!strcmp(key, "alltypes")) cfg_all_types = v;
+    else if (!strcmp(key, "autodump")) cfg_auto_dump = v;
+    else return;
+    cfg_save(key, v);
+}
+bool app_set_target(const char *addr)
+{
+    ble_addr_t a;
+    if (addr[0] && !parse_addr(addr, &a)) return false;
+    if (addr[0] && have_target && !strcasecmp(addr, target_str)) return true;
+    app_disconnect();
+    if (!addr[0]) have_target = false; else { target = a; have_target = true; }
+    strlcpy(target_str, addr, sizeof target_str);
+    cfg_save_str("target", target_str);
+    printf("target=%s\n", target_str);
+    rescan();
+    return true;
+}
+int app_nearby(app_near_t *out, int max)
+{
+    int n = 0;
+    for (int i = 0; i < 8 && n < max; i++) {
+        if (!near_[i].seen_ms || now_ms() - near_[i].seen_ms > 120000) continue;
+        const uint8_t *v = near_[i].a.val;
+        snprintf(out[n].addr, sizeof out[n].addr, "%02x:%02x:%02x:%02x:%02x:%02x", v[5], v[4], v[3], v[2], v[1], v[0]);
+        strlcpy(out[n].name, near_[i].name, sizeof out[n].name);
+        out[n].rssi = near_[i].rssi; out[n].age_s = (now_ms() - near_[i].seen_ms) / 1000; out[n].garmin = near_[i].garmin;
+        n++;
+    }
+    return n;
+}
+void app_set_time(uint32_t unix_utc, int32_t tz, bool set_tz)
+{
+    time_base_unix = unix_utc; time_base_us = esp_timer_get_time(); time_set = true;
+    if (set_tz && tz_offset != (uint32_t)tz) { tz_offset = (uint32_t)tz; cfg_save_u32("tz", tz_offset); }
+    printf("time set unix=%lu tz=%ld\n", (unsigned long)unix_utc, (long)tz_offset);
+}
+
+void app_main(void)
+{
+    esp_err_t r = nvs_flash_init();
+    if (r == ESP_ERR_NVS_NO_FREE_PAGES || r == ESP_ERR_NVS_NEW_VERSION_FOUND) { nvs_flash_erase(); nvs_flash_init(); }
+    uart_driver_install(UART_NUM_0, 1024, 0, 0, NULL, 0);
+    evq = xQueueCreate(10, sizeof(ev_t));
+    cfg_load();
+    pbhttp_load();
+    storage_init();
+    ESP_ERROR_CHECK(nimble_port_init());
+    ble_att_set_preferred_mtu(512);
+    ble_hs_cfg.sync_cb = on_sync;
+    ble_hs_cfg.sm_io_cap = BLE_HS_IO_KEYBOARD_ONLY;
+    ble_hs_cfg.sm_bonding = 1; ble_hs_cfg.sm_mitm = 1; ble_hs_cfg.sm_sc = 1;
+    ble_hs_cfg.sm_our_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
+    ble_hs_cfg.sm_their_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
+    ble_store_config_init();
+    ble_svc_gap_device_name_set("esp-garmin");
+    if (target_str[0]) have_target = parse_addr(target_str, &target);
+    nimble_port_freertos_init(host_task);
+    wifi_mgr_start();
+    webui_start();
+    xTaskCreate(gfdi_task, "gfdi", 8192, NULL, 5, NULL);
+    xTaskCreate(cmd_task, "cmd", 4096, NULL, 5, NULL);
+}

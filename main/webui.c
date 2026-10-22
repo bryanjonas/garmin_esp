@@ -1,0 +1,328 @@
+/* Web UI + JSON API. Also serves the captive portal: any unknown URL on the AP redirects to the UI. */
+#include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <dirent.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include "webui.h"
+#include "app.h"
+#include "wifi_mgr.h"
+#include "pbhttp.h"
+#include "esp_http_server.h"
+#include "esp_log.h"
+#include "esp_system.h"
+#include "esp_spiffs.h"
+#include "esp_timer.h"
+#include "cJSON.h"
+
+extern const char index_html_start[] asm("_binary_index_html_start");
+extern const char index_html_end[]   asm("_binary_index_html_end");
+
+#define FW_VERSION "0.3.0"
+
+/* ------------------------------------------------------------ helpers */
+static esp_err_t send_json(httpd_req_t *r, cJSON *j)
+{
+    char *s = cJSON_PrintUnformatted(j);
+    cJSON_Delete(j);
+    if (!s) return httpd_resp_send_500(r);
+    httpd_resp_set_type(r, "application/json");
+    httpd_resp_set_hdr(r, "Cache-Control", "no-store");
+    esp_err_t e = httpd_resp_send(r, s, HTTPD_RESP_USE_STRLEN);
+    free(s);
+    return e;
+}
+static esp_err_t send_ok(httpd_req_t *r, bool ok, const char *msg)
+{
+    cJSON *j = cJSON_CreateObject();
+    cJSON_AddBoolToObject(j, "ok", ok);
+    if (msg) cJSON_AddStringToObject(j, "msg", msg);
+    return send_json(r, j);
+}
+static cJSON *read_json(httpd_req_t *r)
+{
+    if (r->content_len == 0 || r->content_len > 1024) return NULL;
+    char buf[1025]; int got = 0;
+    while (got < (int)r->content_len) {
+        int n = httpd_req_recv(r, buf + got, r->content_len - got);
+        if (n <= 0) return NULL;
+        got += n;
+    }
+    buf[got] = 0;
+    return cJSON_Parse(buf);
+}
+static const char *jstr(cJSON *j, const char *k) { cJSON *v = cJSON_GetObjectItem(j, k); return cJSON_IsString(v) ? v->valuestring : ""; }
+static double jnum(cJSON *j, const char *k, double d) { cJSON *v = cJSON_GetObjectItem(j, k); return cJSON_IsNumber(v) ? v->valuedouble : d; }
+static bool jbool(cJSON *j, const char *k) { cJSON *v = cJSON_GetObjectItem(j, k); return cJSON_IsTrue(v) || (cJSON_IsNumber(v) && v->valuedouble != 0); }
+
+static bool good_name(const char *n)
+{
+    if (!n[0] || strlen(n) > 31) return false;
+    for (; *n; n++) if (!((*n >= 'a' && *n <= 'z') || (*n >= '0' && *n <= '9') || *n == '_' || *n == '.' || *n == '-')) return false;
+    return true;
+}
+
+/* ------------------------------------------------------------ pages / captive portal */
+static esp_err_t h_index(httpd_req_t *r)
+{
+    httpd_resp_set_type(r, "text/html");
+    httpd_resp_set_hdr(r, "Cache-Control", "no-cache");
+    return httpd_resp_send(r, index_html_start, index_html_end - index_html_start);
+}
+
+static esp_err_t h_fallback(httpd_req_t *r, httpd_err_code_t err)
+{
+    wifi_info_t w; wifi_mgr_info(&w);
+    if (w.ap_active) {                      /* captive portal: send everything unknown to the UI */
+        httpd_resp_set_status(r, "302 Found");
+        httpd_resp_set_hdr(r, "Location", "http://192.168.4.1/");
+        httpd_resp_set_hdr(r, "Cache-Control", "no-store");
+        return httpd_resp_send(r, "Redirecting to setup", HTTPD_RESP_USE_STRLEN);
+    }
+    return httpd_resp_send_err(r, HTTPD_404_NOT_FOUND, "not found");
+}
+
+/* ------------------------------------------------------------ status */
+static esp_err_t h_status(httpd_req_t *r)
+{
+    app_status_t s; app_get_status(&s);
+    wifi_info_t w; wifi_mgr_info(&w);
+    cJSON *j = cJSON_CreateObject();
+    cJSON_AddStringToObject(j, "fw", FW_VERSION);
+    cJSON_AddNumberToObject(j, "uptime", esp_timer_get_time() / 1000000);
+    cJSON_AddNumberToObject(j, "heap", esp_get_free_heap_size());
+    cJSON *wa = cJSON_AddObjectToObject(j, "watch");
+    cJSON_AddBoolToObject(wa, "connected", s.ble_connected);
+    cJSON_AddBoolToObject(wa, "ready", s.gfdi_ready && s.init_done);
+    cJSON_AddBoolToObject(wa, "need_pin", s.need_pin);
+    cJSON_AddBoolToObject(wa, "have_target", s.have_target);
+    cJSON_AddStringToObject(wa, "target", s.target);
+    cJSON_AddNumberToObject(wa, "mtu", s.mtu);
+    cJSON *sy = cJSON_AddObjectToObject(j, "sync");
+    cJSON_AddBoolToObject(sy, "running", s.sync_running);
+    cJSON_AddNumberToObject(sy, "ok", s.stat_ok); cJSON_AddNumberToObject(sy, "fail", s.stat_fail); cJSON_AddNumberToObject(sy, "skip", s.stat_skip);
+    cJSON_AddStringToObject(sy, "file", s.cur_file);
+    cJSON_AddNumberToObject(sy, "off", s.cur_off); cJSON_AddNumberToObject(sy, "size", s.cur_size);
+    cJSON_AddNumberToObject(sy, "last", s.last_sync_unix);
+    cJSON *cf = cJSON_AddObjectToObject(j, "cfg");
+    cJSON_AddBoolToObject(cf, "archive", s.cfg_archive); cJSON_AddBoolToObject(cf, "alltypes", s.cfg_all_types); cJSON_AddBoolToObject(cf, "autodump", s.cfg_auto_dump);
+    cJSON *tm = cJSON_AddObjectToObject(j, "time");
+    cJSON_AddBoolToObject(tm, "set", s.time_set); cJSON_AddNumberToObject(tm, "unix", s.unix_now); cJSON_AddNumberToObject(tm, "tz", (int32_t)s.tz_offset);
+    cJSON *wf = cJSON_AddObjectToObject(j, "wifi");
+    static const char *st[] = { "idle", "connecting", "connected", "failed" };
+    cJSON_AddStringToObject(wf, "state", st[w.sta]); cJSON_AddStringToObject(wf, "ssid", w.ssid); cJSON_AddStringToObject(wf, "ip", w.ip);
+    cJSON_AddNumberToObject(wf, "rssi", w.rssi); cJSON_AddNumberToObject(wf, "reason", w.fail_reason); cJSON_AddBoolToObject(wf, "saved", w.saved);
+    cJSON_AddBoolToObject(wf, "ap", w.ap_active); cJSON_AddStringToObject(wf, "ap_ssid", w.ap_ssid); cJSON_AddNumberToObject(wf, "ap_clients", w.ap_clients);
+    size_t total = 0, used = 0; esp_spiffs_info("storage", &total, &used);
+    cJSON *sg = cJSON_AddObjectToObject(j, "storage");
+    cJSON_AddNumberToObject(sg, "total", total); cJSON_AddNumberToObject(sg, "used", used);
+    return send_json(r, j);
+}
+
+/* ------------------------------------------------------------ files */
+static esp_err_t h_files(httpd_req_t *r)
+{
+    cJSON *arr = cJSON_CreateArray();
+    DIR *d = opendir("/spiffs"); struct dirent *e;
+    while (d && (e = readdir(d))) {
+        char p[300]; struct stat st; snprintf(p, sizeof p, "/spiffs/%s", e->d_name);
+        if (stat(p, &st) != 0) continue;
+        cJSON *o = cJSON_CreateObject();
+        cJSON_AddStringToObject(o, "name", e->d_name); cJSON_AddNumberToObject(o, "size", st.st_size);
+        cJSON_AddItemToArray(arr, o);
+    }
+    if (d) closedir(d);
+    return send_json(r, arr);
+}
+
+static esp_err_t h_file_get(httpd_req_t *r)
+{
+    const char *name = r->uri + strlen("/files/");
+    char clean[40]; strlcpy(clean, name, sizeof clean);
+    char *q = strchr(clean, '?'); if (q) *q = 0;
+    if (!good_name(clean)) return httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "bad name");
+    char path[64]; snprintf(path, sizeof path, "/spiffs/%s", clean);
+    FILE *f = fopen(path, "rb");
+    if (!f) return httpd_resp_send_err(r, HTTPD_404_NOT_FOUND, "no such file");
+    char hdr[80]; snprintf(hdr, sizeof hdr, "attachment; filename=\"%s\"", clean);
+    httpd_resp_set_type(r, "application/octet-stream");
+    httpd_resp_set_hdr(r, "Content-Disposition", hdr);
+    char *buf = malloc(1024); size_t n;
+    if (!buf) { fclose(f); return httpd_resp_send_500(r); }
+    esp_err_t e = ESP_OK;
+    while ((n = fread(buf, 1, 1024, f)) > 0) { e = httpd_resp_send_chunk(r, buf, n); if (e != ESP_OK) break; }
+    free(buf); fclose(f);
+    if (e == ESP_OK) httpd_resp_send_chunk(r, NULL, 0);
+    return e;
+}
+
+static esp_err_t h_file_delete(httpd_req_t *r)
+{
+    char q[80] = "", name[40] = "";
+    if (httpd_req_get_url_query_str(r, q, sizeof q) == ESP_OK) httpd_query_key_value(q, "name", name, sizeof name);
+    if (!strcmp(name, "all")) { app_command("rm all"); return send_ok(r, true, NULL); }
+    if (!good_name(name)) return send_ok(r, false, "bad name");
+    char path[64]; snprintf(path, sizeof path, "/spiffs/%s", name);
+    return send_ok(r, unlink(path) == 0, NULL);
+}
+
+/* ------------------------------------------------------------ watch control */
+static esp_err_t h_sync(httpd_req_t *r) { app_command("sync"); return send_ok(r, true, NULL); }
+static esp_err_t h_disc(httpd_req_t *r) { app_disconnect(); return send_ok(r, true, NULL); }
+static esp_err_t h_unbond(httpd_req_t *r) { app_disconnect(); app_unbond(); return send_ok(r, true, NULL); }
+static esp_err_t h_pin(httpd_req_t *r)
+{
+    cJSON *j = read_json(r);
+    if (!j) return send_ok(r, false, "bad json");
+    double pin = jnum(j, "pin", -1); cJSON_Delete(j);
+    if (pin < 0 || pin > 999999) return send_ok(r, false, "PIN must be 0-999999");
+    app_enter_pin((uint32_t)pin);
+    return send_ok(r, true, NULL);
+}
+static esp_err_t h_nearby(httpd_req_t *r)
+{
+    app_near_t n[8]; int c = app_nearby(n, 8);
+    cJSON *arr = cJSON_CreateArray();
+    for (int i = 0; i < c; i++) {
+        cJSON *o = cJSON_CreateObject();
+        cJSON_AddStringToObject(o, "addr", n[i].addr); cJSON_AddStringToObject(o, "name", n[i].name);
+        cJSON_AddNumberToObject(o, "rssi", n[i].rssi); cJSON_AddNumberToObject(o, "age", n[i].age_s);
+        cJSON_AddItemToArray(arr, o);
+    }
+    return send_json(r, arr);
+}
+static esp_err_t h_target(httpd_req_t *r)
+{
+    cJSON *j = read_json(r);
+    if (!j) return send_ok(r, false, "bad json");
+    bool ok = app_set_target(jstr(j, "addr")); cJSON_Delete(j);
+    return send_ok(r, ok, ok ? NULL : "invalid address");
+}
+static esp_err_t h_config(httpd_req_t *r)
+{
+    cJSON *j = read_json(r);
+    if (!j) return send_ok(r, false, "bad json");
+    const char *k = jstr(j, "key");
+    if (strcmp(k, "archive") && strcmp(k, "alltypes") && strcmp(k, "autodump")) { cJSON_Delete(j); return send_ok(r, false, "unknown key"); }
+    app_set_config(k, jbool(j, "value")); cJSON_Delete(j);
+    return send_ok(r, true, NULL);
+}
+static esp_err_t h_time(httpd_req_t *r)
+{
+    cJSON *j = read_json(r);
+    if (!j) return send_ok(r, false, "bad json");
+    double u = jnum(j, "unix", 0), tz = jnum(j, "tz", 0); cJSON_Delete(j);
+    if (u < 1.6e9) return send_ok(r, false, "bad time");
+    app_set_time((uint32_t)u, (int32_t)tz, true);
+    return send_ok(r, true, NULL);
+}
+static void reboot_cb(void *a) { esp_restart(); }
+static esp_err_t h_reboot(httpd_req_t *r)
+{
+    esp_timer_handle_t t; esp_timer_create_args_t a = { .callback = reboot_cb, .name = "reboot" };
+    esp_timer_create(&a, &t); esp_timer_start_once(t, 500000);
+    return send_ok(r, true, NULL);
+}
+
+/* ------------------------------------------------------------ wifi */
+static esp_err_t h_wifi_scan(httpd_req_t *r)
+{
+    char q[32] = "";
+    if (httpd_req_get_url_query_str(r, q, sizeof q) == ESP_OK && strstr(q, "refresh=1")) wifi_mgr_scan_start();
+    wifi_net_t n[24]; bool scanning; uint32_t age;
+    int c = wifi_mgr_scan_results(n, 24, &scanning, &age);
+    cJSON *j = cJSON_CreateObject();
+    cJSON_AddBoolToObject(j, "scanning", scanning);
+    cJSON_AddNumberToObject(j, "age", age == 0xffffffff ? -1 : (double)age);
+    cJSON *arr = cJSON_AddArrayToObject(j, "networks");
+    for (int i = 0; i < c; i++) {
+        cJSON *o = cJSON_CreateObject();
+        cJSON_AddStringToObject(o, "ssid", n[i].ssid); cJSON_AddNumberToObject(o, "rssi", n[i].rssi); cJSON_AddBoolToObject(o, "secure", n[i].secure);
+        cJSON_AddItemToArray(arr, o);
+    }
+    return send_json(r, j);
+}
+static esp_err_t h_wifi_connect(httpd_req_t *r)
+{
+    cJSON *j = read_json(r);
+    if (!j) return send_ok(r, false, "bad json");
+    char ssid[33], pass[65];
+    strlcpy(ssid, jstr(j, "ssid"), sizeof ssid); strlcpy(pass, jstr(j, "pass"), sizeof pass); cJSON_Delete(j);
+    if (!ssid[0]) return send_ok(r, false, "SSID required");
+    if (pass[0] && strlen(pass) < 8) return send_ok(r, false, "Password must be at least 8 characters");
+    wifi_mgr_connect(ssid, pass);
+    return send_ok(r, true, NULL);
+}
+static esp_err_t h_wifi_forget(httpd_req_t *r) { wifi_mgr_forget(); return send_ok(r, true, NULL); }
+
+/* ------------------------------------------------------------ web-request proxy */
+static esp_err_t h_proxy_get(httpd_req_t *r)
+{
+    cJSON *j = cJSON_CreateObject();
+    pbh_log_t lg[8]; int n = pbhttp_get_log(lg, 8);
+    cJSON *arr = cJSON_AddArrayToObject(j, "log");
+    for (int i = 0; i < n; i++) {
+        cJSON *o = cJSON_CreateObject();
+        cJSON_AddNumberToObject(o, "t", lg[i].uptime_s); cJSON_AddStringToObject(o, "url", lg[i].url);
+        cJSON_AddNumberToObject(o, "status", lg[i].status); cJSON_AddNumberToObject(o, "http", lg[i].http);
+        cJSON_AddNumberToObject(o, "ms", lg[i].ms); cJSON_AddNumberToObject(o, "bytes", lg[i].bytes);
+        cJSON_AddItemToArray(arr, o);
+    }
+    cJSON_AddNumberToObject(j, "now", esp_timer_get_time() / 1000000);
+    return send_json(r, j);
+}
+
+/* ------------------------------------------------------------ OAuth sign-in relay */
+static esp_err_t h_oauth_get(httpd_req_t *r)
+{
+    static pbh_oauth_t o;
+    pbhttp_oauth_get(&o);
+    cJSON *j = cJSON_CreateObject();
+    cJSON_AddBoolToObject(j, "pending", o.pending);
+    cJSON_AddStringToObject(j, "app", o.app); cJSON_AddStringToObject(j, "url", o.url);
+    cJSON_AddStringToObject(j, "keys", o.keys); cJSON_AddNumberToObject(j, "age", o.age_s);
+    return send_json(r, j);
+}
+static esp_err_t h_oauth_post(httpd_req_t *r)
+{
+    cJSON *j = read_json(r);
+    if (!j) return send_ok(r, false, "bad json");
+    char err[80] = "";
+    bool ok = pbhttp_oauth_submit(jstr(j, "result"), err, sizeof err); cJSON_Delete(j);
+    return send_ok(r, ok, ok ? NULL : err);
+}
+
+/* ------------------------------------------------------------ start */
+#define ROUTE(u, m, h) { httpd_uri_t x = { .uri = u, .method = m, .handler = h }; httpd_register_uri_handler(srv, &x); }
+
+void webui_start(void)
+{
+    httpd_config_t c = HTTPD_DEFAULT_CONFIG();
+    c.max_uri_handlers = 32; c.stack_size = 9216; c.lru_purge_enable = true; c.max_open_sockets = 7;
+    c.uri_match_fn = httpd_uri_match_wildcard;
+    httpd_handle_t srv;
+    if (httpd_start(&srv, &c) != ESP_OK) { printf("WEB_FAIL\n"); return; }
+    ROUTE("/", HTTP_GET, h_index);
+    ROUTE("/api/status", HTTP_GET, h_status);
+    ROUTE("/api/files", HTTP_GET, h_files);
+    ROUTE("/api/files", HTTP_DELETE, h_file_delete);
+    ROUTE("/files/*", HTTP_GET, h_file_get);
+    ROUTE("/api/sync", HTTP_POST, h_sync);
+    ROUTE("/api/pin", HTTP_POST, h_pin);
+    ROUTE("/api/watch/nearby", HTTP_GET, h_nearby);
+    ROUTE("/api/watch/target", HTTP_POST, h_target);
+    ROUTE("/api/watch/disconnect", HTTP_POST, h_disc);
+    ROUTE("/api/watch/unbond", HTTP_POST, h_unbond);
+    ROUTE("/api/config", HTTP_POST, h_config);
+    ROUTE("/api/time", HTTP_POST, h_time);
+    ROUTE("/api/reboot", HTTP_POST, h_reboot);
+    ROUTE("/api/oauth", HTTP_GET, h_oauth_get);
+    ROUTE("/api/oauth", HTTP_POST, h_oauth_post);
+    ROUTE("/api/proxy", HTTP_GET, h_proxy_get);
+    ROUTE("/api/wifi/scan", HTTP_GET, h_wifi_scan);
+    ROUTE("/api/wifi/connect", HTTP_POST, h_wifi_connect);
+    ROUTE("/api/wifi/forget", HTTP_POST, h_wifi_forget);
+    httpd_register_err_handler(srv, HTTPD_404_NOT_FOUND, h_fallback);
+    printf("WEB_UP port=80\n");
+}
