@@ -14,7 +14,7 @@ Use ESP-IDF v5.4.1, or build with Docker:
 tools/build-devkitc1-docker.sh
 ```
 
-The Docker build writes the merged flash image, individual binaries and SHA-256 checksums to `dist/`. GitHub Actions also builds DevKit and classic ESP32 firmware; download the matching workflow artifact or release asset.
+The Docker build writes the merged flash image, individual binaries and SHA-256 checksums to `dist/`.
 
 For a first-time DevKit installation, replace `PORT` with the USB Serial/JTAG device (for example `/dev/cu.usbmodem…` on macOS or `/dev/ttyACM0` on Linux):
 
