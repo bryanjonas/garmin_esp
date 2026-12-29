@@ -6,23 +6,58 @@
 #include "pbhttp.h"
 #include "garmin_json.h"
 #include "wifi_mgr.h"
+#include "weather.h"
+#include "app.h"
+#include "upload.h"
 #include "esp_http_client.h"
 #include "esp_crt_bundle.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_heap_caps.h"
 #include "nvs.h"
+#include "esp_random.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
 
 #define MAX_BODY 12288
 static SemaphoreHandle_t busy;
+static SemaphoreHandle_t worker_slot;
+static char auth_id[2][33];
+
+static const char *slot_id(const app_status_t *s, int slot)
+{
+    return slot == 1 ? s->id1 : slot == 2 ? s->id2 : "";
+}
+bool pbhttp_auth_enabled(int slot)
+{
+    app_status_t s; app_get_status(&s);
+    const char *id = slot_id(&s, slot);
+    return id[0] && slot >= 1 && slot <= 2 && !strcmp(id, auth_id[slot - 1]);
+}
+bool pbhttp_auth_set(int slot, bool enabled)
+{
+    if (slot < 1 || slot > 2) return false;
+    app_status_t s; app_get_status(&s);
+    const char *id = slot_id(&s, slot);
+    if (enabled && !id[0]) return false;
+    nvs_handle_t nvs;
+    if (nvs_open("garmin_esp", NVS_READWRITE, &nvs) != ESP_OK) return false;
+    esp_err_t e = nvs_set_str(nvs, slot == 1 ? "wxauth1" : "wxauth2", enabled ? id : "");
+    if (e == ESP_OK) e = nvs_commit(nvs);
+    nvs_close(nvs);
+    if (e != ESP_OK) return false;
+    strlcpy(auth_id[slot - 1], enabled ? id : "", sizeof auth_id[0]);
+    return true;
+}
 static pbh_log_t plog[8]; static int plog_n;      /* ring, plog_n = total added */
 static void log_add(const char *url, int status, int http, uint32_t bytes, int ms)
 {
     pbh_log_t *e = &plog[plog_n % 8];
-    e->uptime_s = esp_timer_get_time() / 1000000; strlcpy(e->url, url, sizeof e->url); e->status = status; e->http = http; e->bytes = bytes; e->ms = ms;
+    e->uptime_s = esp_timer_get_time() / 1000000;
+    size_t url_len = strcspn(url, "?#"); if (url_len >= sizeof e->url) url_len = sizeof e->url - 1;
+    memcpy(e->url, url, url_len); e->url[url_len] = 0;
+    e->status = status; e->http = http; e->bytes = bytes; e->ms = ms;
     plog_n++;
 }
 int pbhttp_get_log(pbh_log_t *out, int max)
@@ -54,10 +89,16 @@ static bool pb_next(pbr_t *r, uint32_t *field, int *wt, uint64_t *v, const uint8
     default: return false;
     }
 }
-typedef struct { uint8_t *d; size_t n, cap; } wbuf_t;
+typedef struct { uint8_t *d; size_t n, cap; bool failed; } wbuf_t;
 static void wput(wbuf_t *b, const void *p, size_t n)
 {
-    if (b->n + n > b->cap) { size_t nc = b->cap ? b->cap * 2 : 128; while (nc < b->n + n) nc *= 2; b->d = realloc(b->d, nc); b->cap = nc; }
+    if (b->failed || !n) return;
+    if (b->n + n > b->cap) {
+        size_t nc = b->cap ? b->cap * 2 : 128; while (nc < b->n + n) nc *= 2;
+        uint8_t *next = realloc(b->d, nc);
+        if (!next) { b->failed = true; return; }
+        b->d = next; b->cap = nc;
+    }
     memcpy(b->d + b->n, p, n); b->n += n;
 }
 static void wvar(wbuf_t *b, uint64_t v) { uint8_t t[10]; int i = 0; do { t[i] = v & 0x7f; v >>= 7; if (v) t[i] |= 0x80; i++; } while (v); wput(b, t, i); }
@@ -68,6 +109,7 @@ static void wfield_bytes(wbuf_t *b, int field, const void *p, size_t n) { wtag(b
 /* ---------------------------------------------------------------- request model */
 typedef struct {
     bool raw;
+    bool fake_auth;
     uint16_t req;
     char *url;
     int method;                   /* proto enum: 1 GET .. 6 HEAD */
@@ -135,6 +177,293 @@ static hreq_t *parse_raw(uint16_t req, const uint8_t *d, size_t n)
 /* ---------------------------------------------------------------- HTTP execution */
 typedef struct { uint8_t *d; size_t n; bool overflow; cJSON *hdrs; } resp_t;
 
+static bool local_path(const char *url, const char **path, bool *garmin_host)
+{
+    const char *scheme = strstr(url, "://");
+    if (!scheme) return false;
+    const char *host = scheme + 3;
+    const char *end = strchr(host, '/');
+    if (!end) return false;
+    size_t hn = end - host;
+    *path = end;
+    *garmin_host = (hn == 10 && !strncasecmp(host, "garmin.com", 10)) ||
+                   (hn == 9 && !strncasecmp(host, "garmin.cn", 9));
+    /* Only Garmin hosts may receive locally generated OAuth credentials. */
+    if (hn >= 11 && !strncasecmp(host + hn - 11, ".garmin.com", 11)) *garmin_host = true;
+    if (hn >= 10 && !strncasecmp(host + hn - 10, ".garmin.cn", 10)) *garmin_host = true;
+    return true;
+}
+
+static bool vendor_host(const char *url)
+{
+    const char *path; bool garmin;
+    if (!local_path(url, &path, &garmin)) return false;
+    if (garmin) return true;
+    const char *host = strstr(url, "://") + 3;
+    size_t len = path - host;
+    return (len == 9 && !strncasecmp(host, "dciwx.com", 9)) ||
+           (len >= 10 && !strncasecmp(host + len - 10, ".dciwx.com", 10));
+}
+
+static bool is_auth_path(const char *path)
+{
+    return !strncmp(path, "/api/oauth/", 11) || !strncmp(path, "/oauth/", 7) ||
+           !strncmp(path, "/oauthTokenExchangeService/", 27);
+}
+
+static void random_uuid(char out[37])
+{
+    uint8_t b[16]; esp_fill_random(b, sizeof b);
+    b[6] = (b[6] & 15) | 0x40; b[8] = (b[8] & 63) | 0x80;
+    snprintf(out, 37, "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+             b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9],
+             b[10], b[11], b[12], b[13], b[14], b[15]);
+}
+
+static void random_secret(char out[36])
+{
+    static const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    uint8_t bytes[35]; esp_fill_random(bytes, sizeof bytes);
+    for (int i = 0; i < 35; i++) out[i] = alphabet[bytes[i] % (sizeof alphabet - 1)];
+    out[35] = 0;
+}
+
+static void credentials_request(uint16_t req, const uint8_t *data, size_t len)
+{
+    pbr_t r = { data, data + len }; uint32_t f; int wt; uint64_t v; const uint8_t *p; size_t pl;
+    bool gc_oauth = false;
+    while (pb_next(&r, &f, &wt, &v, &p, &pl))
+        if (f == 1 && wt == 2 && pl == 0) gc_oauth = true;
+    if (!gc_oauth) { printf("PBHTTP unsupported CredentialsService request\n"); return; }
+    app_status_t s; app_get_status(&s);
+    if (!s.active_watch || !pbhttp_auth_enabled(s.active_watch)) {
+        printf("PBHTTP Garmin credentials requested by watch %d; experimental auth disabled\n", s.active_watch);
+        return;
+    }
+    char key[37], token[37], consumer_secret[36], oauth_secret[36];
+    random_uuid(key); random_uuid(token);
+    random_secret(consumer_secret); random_secret(oauth_secret);
+    wbuf_t credentials = {0}, response = {0}, service = {0}, smart = {0};
+    wfield_bytes(&credentials, 1, key, strlen(key));
+    wfield_bytes(&credentials, 2, consumer_secret, strlen(consumer_secret));
+    wfield_bytes(&credentials, 3, token, strlen(token));
+    wfield_bytes(&credentials, 4, oauth_secret, strlen(oauth_secret));
+    if (!credentials.failed) {
+        wfield_bytes(&response, 1, credentials.d, credentials.n);
+        wfield_var(&response, 2, 0); /* GCSLocation.PRODUCTION */
+    }
+    if (!response.failed && !credentials.failed) wfield_bytes(&service, 2, response.d, response.n);
+    if (!service.failed && !response.failed && !credentials.failed) wfield_bytes(&smart, 27, service.d, service.n);
+    free(credentials.d); free(response.d); free(service.d);
+    if (credentials.failed || response.failed || service.failed || smart.failed) {
+        free(smart.d); printf("PBHTTP Garmin credentials response out of memory\n"); return;
+    }
+    printf("PBHTTP local Garmin credentials response watch=%d req=%u\n", s.active_watch, req);
+    gfdi_send_pb_response(req, smart.d, smart.n);
+}
+
+static bool json_response(resp_t *r, cJSON *j)
+{
+    char *s = cJSON_PrintUnformatted(j);
+    cJSON_Delete(j);
+    if (!s) return false;
+    r->d = (uint8_t *)s; r->n = strlen(s);
+    cJSON_AddStringToObject(r->hdrs, "content-type", "application/json");
+    return true;
+}
+
+/* The watch only knows this stable virtual URL. The bridge supplies its own
+ * bearer credential and the active watch's persistent ID before forwarding. */
+#define RUNCLUB_GOAL_URL "https://runclub.bridge.invalid/weekly-goal"
+
+static int runclub_goal_error(resp_t *out, int *http_status, int code, const char *error)
+{
+    cJSON *j = cJSON_CreateObject();
+    if (!j) return 0;
+    cJSON_AddStringToObject(j, "error", error);
+    if (!json_response(out, j)) return 0;
+    *http_status = code;
+    return 100;
+}
+
+static bool local_auth_response(hreq_t *h, resp_t *r)
+{
+    const char *path; bool garmin;
+    if (!h->raw || !h->fake_auth || !local_path(h->url, &path, &garmin) ||
+        !garmin || !is_auth_path(path) || h->method != 3) return false;
+    bool camel = !strncmp(path, "/oauthTokenExchangeService/connectToIT", 38);
+    bool exchange = !strncmp(path, "/oauth/connect_exchange/token", 29);
+    bool refresh = !strncmp(path, "/oauth/refresh_token/token", 26) ||
+                   !strncmp(path, "/api/oauth/token", 16);
+    if (!camel && !exchange && !refresh) return false;
+    char access[37], token[37], customer[37];
+    random_uuid(access); random_uuid(token); random_uuid(customer);
+    /* The watch checks scope names before requesting weather and ephemeris. */
+    const char *scopes = "GCS_EPHEMERIS_SONY_READ GCS_WEATHER_RACEDAY_READ "
+        "GCS_CIQ_APPSTORE_MOBILE_READ GCS_EMERGENCY_ASSISTANCE_CREATE "
+        "GCS_GEOLOCATION_ELEVATION_READ GCS_IMAGE_READ GCS_IMAGE_STORAGE_READ "
+        "GCS_LIVETRACK_FIT_CREATE GCS_LIVETRACK_FIT_READ GCS_LIVETRACK_FIT_UPDATE "
+        "OMT_GOLF_SUBSCRIPTION_READ OMT_SUBSCRIPTION_READ CSE_CDS_ACCOUNT_READ "
+        "GCS_DEVICE_INSTRUCTION_OUTDOOR_READ GCS_LIVE_EVENT_SHARING_CREATE "
+        "GCS_LTE_SIGNAL_UPDATE GCS_MESSAGING_FITNESS_CREATE "
+        "GCS_MESSAGING_FITNESS_READ GCS_MESSAGING_FITNESS_UPDATE "
+        "GCS_STOCKS_READ GCS_TIDE_READ MARINE_SERVER_ACCESS "
+        "MARINE_SERVER_CHARTS_SUBSCRIPTION_READ MARINE_SERVER_CHARTS_SUBSCRIPTION_WRITE "
+        "OMT_BIRDSEYE_READ OMT_OUTDOOR_MAP_SUBSCRIPTION_CREATE "
+        "OMT_OUTDOOR_MAP_SUBSCRIPTION_DELETE OMT_OUTDOOR_MAP_SUBSCRIPTION_READ "
+        "YAR_BILLING_SUBSCRIBER_READ YAR_INREACH_HERMES_READ "
+        "YAR_INREACH_IRIS_CREATE YAR_INREACH_IRIS_READ YAR_INREACH_IRIS_UPDATE "
+        "YAR_INREACH_VOICE_EVENT_CREATE";
+    cJSON *j = cJSON_CreateObject(); if (!j) return false;
+    if (refresh && h->body) {
+        const char *start = memmem(h->body, h->body_len, "refresh_token=", 14);
+        if (start) {
+            start += 14;
+            size_t left = h->body_len - (start - (const char *)h->body);
+            const char *end = memchr(start, '&', left);
+            size_t n = end ? (size_t)(end - start) : left;
+            if (n && n < sizeof token) { memcpy(token, start, n); token[n] = 0; }
+        }
+    }
+    cJSON_AddStringToObject(j, camel ? "accessToken" : "access_token", access);
+    cJSON_AddStringToObject(j, camel ? "tokenType" : "token_type", "Bearer");
+    cJSON_AddNumberToObject(j, camel ? "expiresIn" : "expires_in", 7776000);
+    cJSON_AddStringToObject(j, "scope", scopes);
+    cJSON_AddStringToObject(j, camel ? "refreshToken" : "refresh_token", token);
+    cJSON_AddStringToObject(j, camel ? "refreshTokenExpiresIn" : "refresh_token_expires_in", "31536000");
+    cJSON_AddStringToObject(j, "customerId", customer);
+    if (!json_response(r, j)) return false;
+    printf("PBHTTP local Garmin OAuth response\n");
+    return true;
+}
+
+static int garmin_icon(int wmo)
+{
+    if (wmo < 0) return 0;
+    if (wmo == 0) return 5;
+    if (wmo <= 2) return 8;
+    if (wmo == 3) return 15;
+    if (wmo == 45 || wmo == 48) return 47;
+    if (wmo >= 71 && wmo <= 77) return 38;
+    if (wmo >= 85 && wmo <= 86) return 38;
+    if (wmo >= 95) return 27;
+    if (wmo >= 51 && wmo <= 82) return 17;
+    return 5;
+}
+static const char *weather_desc(int wmo)
+{
+    if (wmo < 0) return "Unknown";
+    if (wmo == 0) return "Clear";
+    if (wmo <= 2) return "Partly cloudy";
+    if (wmo == 3) return "Cloudy";
+    if (wmo == 45 || wmo == 48) return "Fog";
+    if (wmo >= 71 && wmo <= 77) return "Snow";
+    if (wmo >= 85 && wmo <= 86) return "Snow showers";
+    if (wmo >= 95) return "Thunderstorm";
+    return "Rain";
+}
+static const char *query_value(const char *path, const char *key, char *out, size_t n)
+{
+    const char *q = strchr(path, '?'); if (!q) return "";
+    size_t kl = strlen(key);
+    while (q && *q) {
+        q++;
+        if (!strncmp(q, key, kl) && q[kl] == '=') {
+            q += kl + 1; size_t i = 0;
+            while (q[i] && q[i] != '&' && i + 1 < n) { out[i] = q[i]; i++; }
+            out[i] = 0; return out;
+        }
+        q = strchr(q, '&');
+    }
+    return "";
+}
+static cJSON *weather_value(float v, const char *unit)
+{
+    cJSON *j = cJSON_CreateObject();
+    cJSON_AddNumberToObject(j, "value", v);
+    cJSON_AddStringToObject(j, "units", unit);
+    return j;
+}
+static cJSON *wind_value(const weather_point_t *p, const char *unit)
+{
+    cJSON *w = cJSON_CreateObject();
+    cJSON_AddItemToObject(w, "speed", weather_value(!strcmp(unit, "KILOMETERS_PER_HOUR") ? p->wind * 3.6f : p->wind, unit));
+    cJSON_AddNumberToObject(w, "direction", p->wind_dir);
+    static const char *dirs[] = {"N","NE","E","SE","S","SW","W","NW"};
+    cJSON_AddStringToObject(w, "directionString", dirs[((p->wind_dir + 22) / 45) % 8]);
+    return w;
+}
+static bool local_weather_response(hreq_t *h, resp_t *r)
+{
+    const char *path; bool garmin;
+    bool dci = !strncasecmp(h->url, "https://cache.dciwx.com/", 24) ||
+               !strncasecmp(h->url, "http://cache.dciwx.com/", 23);
+    if (!h->raw || !local_path(h->url, &path, &garmin) || (!garmin && !dci) ||
+        strncmp(path, "/weather/", 9)) return false;
+    weather_snapshot_t s;
+    if (!weather_get(&s)) { weather_refresh(); return false; }
+    char temp_buf[32], speed_buf[32], duration_buf[12];
+    const char *tu = query_value(path, "tempUnit", temp_buf, sizeof temp_buf);
+    const char *su = query_value(path, "speedUnit", speed_buf, sizeof speed_buf);
+    const char *temp_unit = !strcmp(tu, "FAHRENHEIT") ? "FAHRENHEIT" : "CELSIUS";
+    const char *speed_unit = !strcmp(su, "KILOMETERS_PER_HOUR") ? "KILOMETERS_PER_HOUR" : "METERS_PER_SECOND";
+    float scale = !strcmp(temp_unit, "FAHRENHEIT") ? 1.8f : 1.0f;
+    float offset = !strcmp(temp_unit, "FAHRENHEIT") ? 32.0f : 0.0f;
+    cJSON *j = NULL;
+    if (!strncmp(path, "/weather/v2/current", 19) || !strncmp(path, "/weather/v1/current", 19)) {
+        const weather_point_t *p = &s.current;
+        j = cJSON_CreateObject();
+        cJSON_AddNumberToObject(j, "epochSeconds", p->unix_time);
+        cJSON_AddItemToObject(j, "temperature", weather_value(p->temp * scale + offset, temp_unit));
+        cJSON_AddItemToObject(j, "feelsLikeTemperature", weather_value(p->feels * scale + offset, temp_unit));
+        cJSON_AddItemToObject(j, "dewPoint", weather_value(p->dew * scale + offset, temp_unit));
+        cJSON_AddStringToObject(j, "description", weather_desc(p->condition));
+        cJSON_AddNumberToObject(j, "icon", garmin_icon(p->condition));
+        cJSON_AddNumberToObject(j, "relativeHumidity", p->humidity);
+        cJSON_AddItemToObject(j, "wind", wind_value(p, speed_unit));
+        cJSON_AddStringToObject(j, "locationName", WEATHER_LOCATION);
+    } else if (!strncmp(path, "/weather/v2/forecast/hour", 25) || !strncmp(path, "/weather/v1/forecast/hour", 25)) {
+        j = cJSON_CreateArray(); int count = s.hour_count;
+        const char *dv = query_value(path, "duration", duration_buf, sizeof duration_buf);
+        if (*dv && atoi(dv) > 0 && atoi(dv) < count) count = atoi(dv);
+        for (int i = 0; i < count; i++) {
+            const weather_point_t *p = &s.hours[i];
+            cJSON *o = cJSON_CreateObject();
+            cJSON_AddNumberToObject(o, "epochSeconds", p->unix_time);
+            cJSON_AddItemToObject(o, "temp", weather_value(p->temp * scale + offset, temp_unit));
+            cJSON_AddItemToObject(o, "feelsLikeTemperature", weather_value(p->feels * scale + offset, temp_unit));
+            cJSON_AddItemToObject(o, "dewPoint", weather_value(p->dew * scale + offset, temp_unit));
+            cJSON_AddStringToObject(o, "description", weather_desc(p->condition));
+            cJSON_AddNumberToObject(o, "icon", garmin_icon(p->condition));
+            cJSON_AddNumberToObject(o, "precipProb", p->precip);
+            cJSON_AddNumberToObject(o, "relativeHumidity", p->humidity);
+            cJSON_AddNumberToObject(o, "uvIndex", p->uv);
+            cJSON_AddItemToObject(o, "wind", wind_value(p, speed_unit));
+            cJSON_AddItemToArray(j, o);
+        }
+    } else if (!strncmp(path, "/weather/v2/forecast/day", 24) || !strncmp(path, "/weather/v1/forecast/day", 24)) {
+        j = cJSON_CreateArray(); int count = s.day_count;
+        const char *dv = query_value(path, "duration", duration_buf, sizeof duration_buf);
+        if (*dv && atoi(dv) > 0 && atoi(dv) < count) count = atoi(dv);
+        for (int i = 0; i < count; i++) {
+            const weather_point_t *p = &s.days[i];
+            cJSON *o = cJSON_CreateObject();
+            cJSON_AddNumberToObject(o, "dayOfWeek", ((p->unix_time + s.utc_offset) / 86400 + 3) % 7 + 1);
+            cJSON_AddStringToObject(o, "description", weather_desc(p->condition));
+            cJSON_AddStringToObject(o, "summary", weather_desc(p->condition));
+            cJSON_AddItemToObject(o, "high", weather_value(p->high * scale + offset, temp_unit));
+            cJSON_AddItemToObject(o, "low", weather_value(p->low * scale + offset, temp_unit));
+            cJSON_AddNumberToObject(o, "precipProb", p->precip);
+            cJSON_AddNumberToObject(o, "icon", garmin_icon(p->condition));
+            cJSON_AddItemToArray(j, o);
+        }
+    }
+    if (!j) return false;
+    if (!json_response(r, j)) return false;
+    printf("PBHTTP local Garmin weather %u bytes\n", (unsigned)r->n);
+    return true;
+}
+
 static esp_err_t http_ev(esp_http_client_event_t *e)
 {
     resp_t *r = e->user_data;
@@ -155,9 +484,51 @@ static esp_err_t http_ev(esp_http_client_event_t *e)
 static int run_http(hreq_t *h, int *http_status, resp_t *out)
 {
     *http_status = 0;
+    bool goal = !h->raw && h->method == 1 && !strcmp(h->url, RUNCLUB_GOAL_URL);
+    char goal_url[320] = {0}, post_url[193] = {0}, token[129] = {0};
+    char goal_id[81] = {0};
+    bool goal_force = false;
+    if (goal) {
+        app_status_t s; app_get_status(&s);
+        const char *watch_id = slot_id(&s, s.active_watch);
+        if (!s.ble_connected || !upload_watch_id_valid(watch_id))
+            return runclub_goal_error(out, http_status, 409, "watch_unassigned");
+        strlcpy(goal_id, watch_id, sizeof goal_id);
+        for (const cJSON *it = h->headers->child; it; it = it->next)
+            if (it->string && !strcasecmp(it->string, "X-RunClub-Refresh") &&
+                cJSON_IsString(it) && !strcmp(it->valuestring, "1")) goal_force = true;
+        if (!upload_get_hub_credentials(post_url, sizeof post_url, token, sizeof token))
+            return runclub_goal_error(out, http_status, 503, "hub_not_configured");
+        const char *suffix = "/api/v1/hub/activities";
+        size_t base_len = strlen(post_url) - strlen(suffix);
+        int n = snprintf(goal_url, sizeof goal_url, "%.*s/api/v1/hub/watches/%s/weekly-goal",
+                         (int)base_len, post_url, watch_id);
+        if (n < 0 || n >= sizeof goal_url) {
+            memset(token, 0, sizeof token);
+            return runclub_goal_error(out, http_status, 503, "hub_url_too_long");
+        }
+        char cached[768];
+        if (!goal_force && upload_goal_cache_get(goal_id, cached, sizeof cached)) {
+            out->d = (uint8_t *)strdup(cached);
+            if (out->d) {
+                out->n = strlen(cached);
+                cJSON_AddStringToObject(out->hdrs, "content-type", "application/json");
+                *http_status = 200;
+                memset(token, 0, sizeof token);
+                return 100;
+            }
+        }
+    }
+    if (local_auth_response(h, out) || local_weather_response(h, out)) {
+        *http_status = 200;
+        return 100;
+    }
+    const char *path; bool garmin;
+    if (h->fake_auth && local_path(h->url, &path, &garmin) && garmin && is_auth_path(path))
+        return h->raw ? 200 : 300;
     wifi_info_t w; wifi_mgr_info(&w);
-    if (w.sta != WIFI_ST_CONNECTED) { printf("PBHTTP no network\n"); return 200; }
-    char *url = strdup(h->url);
+    if (w.sta != WIFI_ST_CONNECTED) { printf("PBHTTP no network\n"); return h->raw ? 200 : 300; }
+    char *url = strdup(goal ? goal_url : h->url);
     if (!url) return 0;
     esp_http_client_config_t c = { .url = url, .event_handler = http_ev, .user_data = out, .timeout_ms = 15000,
                                    .buffer_size = 1536, .buffer_size_tx = 1024, .crt_bundle_attach = esp_crt_bundle_attach, .keep_alive_enable = false };
@@ -166,29 +537,43 @@ static int run_http(hreq_t *h, int *http_status, resp_t *out)
     static const esp_http_client_method_t M[] = { HTTP_METHOD_GET, HTTP_METHOD_GET, HTTP_METHOD_PUT, HTTP_METHOD_POST, HTTP_METHOD_DELETE, HTTP_METHOD_PATCH, HTTP_METHOD_HEAD };
     esp_http_client_set_method(cl, M[h->method >= 0 && h->method <= 6 ? h->method : 1]);
     for (const cJSON *it = h->headers->child; it; it = it->next) if (cJSON_IsString(it)) esp_http_client_set_header(cl, it->string, it->valuestring);
+    char authorization[140] = {0};
+    if (goal) {
+        snprintf(authorization, sizeof authorization, "Bearer %s", token);
+        esp_http_client_set_header(cl, "Authorization", authorization);
+        memset(token, 0, sizeof token);
+    }
     if (h->body_len) esp_http_client_set_post_field(cl, (const char *)h->body, h->body_len);
     int64_t t0 = esp_timer_get_time();
     esp_err_t e = esp_http_client_perform(cl);
     *http_status = esp_http_client_get_status_code(cl);
-    printf("PBHTTP %s %s -> err=%s http=%d bytes=%u %lldms heap=%lu\n", h->method == 3 ? "POST" : h->method == 1 ? "GET" : "REQ", url, esp_err_to_name(e), *http_status,
+    bool auth_path = local_path(url, &path, &garmin) && garmin && is_auth_path(path);
+    int url_print_len = auth_path ? 14 : (int)strcspn(url, "?#");
+    if (url_print_len > 120) url_print_len = 120;
+    printf("PBHTTP %s %.*s -> err=%s http=%d bytes=%u %lldms heap=%lu\n", h->method == 3 ? "POST" : h->method == 1 ? "GET" : "REQ", url_print_len, auth_path ? "[Garmin OAuth]" : url, esp_err_to_name(e), *http_status,
            (unsigned)out->n, (long long)((esp_timer_get_time() - t0) / 1000), (unsigned long)esp_get_free_heap_size());
     esp_http_client_cleanup(cl); free(url);
-    if (e != ESP_OK) { *http_status = 0; return e == ESP_ERR_HTTP_EAGAIN || e == ESP_ERR_TIMEOUT ? 200 : 0; }
-    if (out->overflow) return 300;
+    memset(authorization, 0, sizeof authorization);
+    if (e != ESP_OK) { *http_status = 0; return e == ESP_ERR_HTTP_EAGAIN || e == ESP_ERR_TIMEOUT ? (h->raw ? 200 : 300) : 0; }
+    if (out->overflow) return h->raw ? 300 : 402;
+    if (goal && *http_status == 200 && out->d) upload_goal_cache_store(goal_id, (const char *)out->d);
     return 100;
 }
 
 /* ---------------------------------------------------------------- response building */
 static uint8_t *wrap_smart(wbuf_t *http_service, size_t *len)   /* Smart{ http_service(2) } */
 {
+    if (http_service->failed) { free(http_service->d); *len = 0; return NULL; }
     wbuf_t s = { 0 }; wfield_bytes(&s, 2, http_service->d, http_service->n);
-    free(http_service->d); *len = s.n; return s.d;
+    free(http_service->d);
+    if (s.failed) { free(s.d); *len = 0; return NULL; }
+    *len = s.n; return s.d;
 }
 
 static uint8_t *build_web_response(hreq_t *h, int status, int http_status, resp_t *r, size_t *len)
 {
     uint8_t *body = NULL, *hdrs = NULL; size_t body_len = 0, hdrs_len = 0;
-    if (status == 100 && h->max_len && r->n > h->max_len) status = 300;
+    if (status == 100 && h->max_len && r->n > h->max_len) status = 402;
     if (status == 100) {
         cJSON *content = NULL; const cJSON *ct = cJSON_GetObjectItem(r->hdrs, "content-type");
         bool is_json = cJSON_IsString(ct) && strcasestr(ct->valuestring, "application/json");
@@ -204,6 +589,7 @@ static uint8_t *build_web_response(hreq_t *h, int status, int http_status, resp_
     if (hdrs) wfield_bytes(&wr, 4, hdrs, hdrs_len);
     if (status == 100) wfield_var(&wr, 5, 0);
     free(body); free(hdrs);
+    if (wr.failed) { free(wr.d); *len = 0; return NULL; }
     wbuf_t hs = { 0 }; wfield_bytes(&hs, 2, wr.d, wr.n); free(wr.d);        /* HttpService.webResponse = 2 */
     return wrap_smart(&hs, len);
 }
@@ -220,6 +606,7 @@ static uint8_t *build_raw_response(hreq_t *h, int status, int http_status, resp_
             wfield_bytes(&wr, 5, hb.d, hb.n); free(hb.d);
         }
     }
+    if (wr.failed) { free(wr.d); *len = 0; return NULL; }
     wbuf_t hs = { 0 }; wfield_bytes(&hs, 6, wr.d, wr.n); free(wr.d);        /* HttpService.rawResponse = 6 */
     return wrap_smart(&hs, len);
 }
@@ -230,15 +617,30 @@ static void http_task(void *arg)
     resp_t r = { .hdrs = cJSON_CreateObject() };
     int http_status = 0, status;
     int64_t t0 = esp_timer_get_time();
-    if (xSemaphoreTake(busy, pdMS_TO_TICKS(30000)) != pdTRUE) status = 200;
+    if (!busy || xSemaphoreTake(busy, pdMS_TO_TICKS(30000)) != pdTRUE) status = h->raw ? 200 : 300;
     else { status = run_http(h, &http_status, &r); xSemaphoreGive(busy); }
-    log_add(h->url, status, http_status, r.n, (esp_timer_get_time() - t0) / 1000);
+    const char *path; bool garmin;
+    const char *log_url = local_path(h->url, &path, &garmin) && garmin && is_auth_path(path) ? "[Garmin OAuth]" : h->url;
+    log_add(log_url, status, http_status, r.n, (esp_timer_get_time() - t0) / 1000);
     size_t len = 0;
     uint8_t *out = h->raw ? build_raw_response(h, status, http_status, &r, &len) : build_web_response(h, status, http_status, &r, &len);
     printf("PBHTTP response req=%u status=%d http=%d %u bytes\n", h->req, status, http_status, (unsigned)len);
     if (out) gfdi_send_pb_response(h->req, out, len);
     free(r.d); cJSON_Delete(r.hdrs); hreq_free(h);
+    xSemaphoreGive(worker_slot);
     vTaskDelete(NULL);
+}
+
+static void http_busy_reply(hreq_t *h)
+{
+    resp_t r = { .hdrs = cJSON_CreateObject() };
+    size_t len = 0;
+    /* Garmin uses different timeout codes for raw resources and Connect IQ web requests. */
+    uint8_t *out = h->raw ? build_raw_response(h, 200, 0, &r, &len) :
+                            build_web_response(h, 300, 0, &r, &len);
+    if (out) gfdi_send_pb_response(h->req, out, len);
+    cJSON_Delete(r.hdrs);
+    hreq_free(h);
 }
 
 /* ---------------------------------------------------------------- OAuth */
@@ -344,6 +746,7 @@ void pbhttp_handle(uint16_t req, const uint8_t *smart, size_t len)
 {
     pbr_t r = { smart, smart + len }; uint32_t f; int wt; uint64_t v; const uint8_t *p; size_t pl;
     while (pb_next(&r, &f, &wt, &v, &p, &pl)) {
+        if (f == 27 && wt == 2) { credentials_request(req, p, pl); return; }
         if (f != 2 || wt != 2) continue;                       /* Smart.http_service */
         pbr_t hr = { p, p + pl }; uint32_t hf; int hw; uint64_t hv; const uint8_t *hp; size_t hl;
         while (pb_next(&hr, &hf, &hw, &hv, &hp, &hl)) {
@@ -355,8 +758,41 @@ void pbhttp_handle(uint16_t req, const uint8_t *smart, size_t len)
             else if (hf == 11) { printf("PBHTTP showURL ignored\n"); continue; }
             else continue;
             if (!h) { printf("PBHTTP bad request\n"); return; }
-            printf("PBHTTP req=%u %s method=%d url=%s hdrs=%d body=%u max=%u\n", req, h->raw ? "raw" : "web", h->method, h->url, cJSON_GetArraySize(h->headers), (unsigned)h->body_len, (unsigned)h->max_len);
-            if (xTaskCreate(http_task, "http", 10240, h, 4, NULL) != pdPASS) { printf("PBHTTP no memory for task\n"); hreq_free(h); }
+            app_status_t active; app_get_status(&active);
+            h->fake_auth = active.active_watch && pbhttp_auth_enabled(active.active_watch);
+            const char *path; bool garmin;
+            bool auth_path = local_path(h->url, &path, &garmin) && garmin && is_auth_path(path);
+            int url_print_len = auth_path ? 14 : (int)strcspn(h->url, "?#");
+            if (url_print_len > 120) url_print_len = 120;
+            printf("PBHTTP req=%u %s method=%d url=%.*s hdrs=%d body=%u max=%u xfer=%d\n", req, h->raw ? "raw" : "web", h->method,
+                   url_print_len, auth_path ? "[Garmin OAuth]" : h->url, cJSON_GetArraySize(h->headers), (unsigned)h->body_len, (unsigned)h->max_len, h->use_xfer);
+            if (h->raw && h->fake_auth) {
+                resp_t local = { .hdrs = cJSON_CreateObject() };
+                bool handled = local.hdrs && (local_auth_response(h, &local) || local_weather_response(h, &local));
+                if (handled) {
+                    size_t len = 0;
+                    uint8_t *out = build_raw_response(h, 100, 200, &local, &len);
+                    log_add(auth_path ? "[Garmin OAuth]" : h->url, 100, 200, local.n, 0);
+                    if (out) gfdi_send_pb_response(h->req, out, len);
+                    free(local.d); cJSON_Delete(local.hdrs); hreq_free(h);
+                    return;
+                }
+                free(local.d); cJSON_Delete(local.hdrs);
+                if (vendor_host(h->url)) {
+                    printf("PBHTTP bridge-only vendor request skipped req=%u\n", req);
+                    log_add(auth_path ? "[Garmin OAuth]" : h->url, 200, 0, 0, 0);
+                    http_busy_reply(h);
+                    return;
+                }
+            }
+            if (!worker_slot || xSemaphoreTake(worker_slot, 0) != pdTRUE) {
+                printf("PBHTTP busy req=%u\n", req);
+                http_busy_reply(h);
+            } else if (xTaskCreate(http_task, "http", 10240, h, 4, NULL) != pdPASS) {
+                printf("PBHTTP no memory for task\n");
+                xSemaphoreGive(worker_slot);
+                http_busy_reply(h);
+            }
             return;
         }
     }
@@ -365,7 +801,19 @@ void pbhttp_handle(uint16_t req, const uint8_t *smart, size_t len)
 /* ---------------------------------------------------------------- init */
 void pbhttp_load(void)
 {
+    nvs_handle_t nvs;
+    if (nvs_open("garmin_esp", NVS_READONLY, &nvs) == ESP_OK) {
+        size_t n = sizeof auth_id[0];
+        if (nvs_get_str(nvs, "wxauth1", auth_id[0], &n) != ESP_OK) auth_id[0][0] = 0;
+        n = sizeof auth_id[1];
+        if (nvs_get_str(nvs, "wxauth2", auth_id[1], &n) != ESP_OK) auth_id[1][0] = 0;
+        nvs_close(nvs);
+    }
     if (!busy) busy = xSemaphoreCreateMutex();
+    if (!worker_slot) {
+        worker_slot = xSemaphoreCreateBinary();
+        if (worker_slot) xSemaphoreGive(worker_slot);
+    }
 }
 
 /* Self test: build the protobuf a watch would send for a JSON GET and run it through the real pipeline.

@@ -30,6 +30,7 @@ button.btn.danger{background:none;color:var(--bad);border:1px solid var(--line)}
 button.btn:disabled{opacity:.5;cursor:default}
 .actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
 input[type=text],input[type=password],input[type=number]{width:100%;padding:9px 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--ink);font:inherit}
+.name-input{max-width:260px;min-width:0}
 label.f{display:block;font-size:13px;color:var(--mute);margin:10px 0 4px}
 .list .item{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:10px 4px;border-top:1px solid var(--line);cursor:pointer}
 .list .item:first-child{border-top:0}
@@ -47,6 +48,7 @@ table{width:100%;border-collapse:collapse}
 td{padding:8px 4px;border-top:1px solid var(--line);vertical-align:middle}
 tr:first-child td{border-top:0}
 td.n{word-break:break-all}
+code{word-break:break-all;font-size:12px}
 td.r{text-align:right;white-space:nowrap}
 a{color:var(--acc)}
 .banner{background:var(--chip);border-left:3px solid var(--warn);padding:10px 12px;border-radius:6px;margin-bottom:12px}
@@ -92,7 +94,7 @@ a{color:var(--acc)}
   <div class="card">
     <h2>Watch</h2>
     <div class="row"><span class="k">Link</span><span id="wLink"></span></div>
-    <div class="row"><span class="k">Address</span><span id="wAddr"></span></div>
+    <div class="row"><span class="k">Active watch</span><span id="wAddr"></span></div>
     <div class="row"><span class="k">Last sync</span><span id="wLast"></span></div>
     <div id="prog" style="display:none"><div class="row"><span class="k" id="pFile"></span><span id="pPct"></span></div><div class="bar"><i id="pBar"></i></div></div>
     <div class="row"><span class="k">This run</span><span id="wRun"></span></div>
@@ -116,19 +118,24 @@ a{color:var(--acc)}
     <div class="msg" id="fMsg"></div>
     <div class="actions"><button class="btn sec" id="fRefresh">Refresh</button><button class="btn danger" id="fDelAll">Delete all</button></div>
   </div>
-  <div class="sub">Prefixes: <b>a</b> activity, <b>m</b> monitoring, <b>s</b> sleep, <b>f</b> other. Files are standard Garmin FIT files.</div>
+  <div class="sub">New filenames begin with a watch ID prefix. Older files need an explicitly assigned watch ID before RunClub can receive them.</div>
 </section>
 
 <section id="watch">
   <div class="card">
-    <h2>Paired watch</h2>
-    <div class="row"><span class="k">Address</span><span id="tAddr">none</span></div>
-    <div class="actions"><button class="btn danger" id="unbondBtn">Forget bond</button><button class="btn danger" id="clearTarget">Clear watch</button></div>
+    <h2>Saved watches</h2>
+    <div class="row"><span class="k">Watch 1</span><span id="tAddr">none</span><button class="btn sec" id="syncWatch1">Sync</button><button class="btn danger" id="clearTarget">Remove</button></div>
+    <div class="row"><span class="k">Watch ID</span><code id="tId1">—</code></div>
+    <div class="row"><label class="k" for="name1">Name</label><input class="name-input" type="text" id="name1" maxlength="19" autocomplete="off" spellcheck="false" placeholder="Watch 1"><button class="btn sec" id="saveName1">Save</button></div>
+    <div class="row"><span class="k">Watch 2</span><span id="tAddr2">none</span><button class="btn sec" id="syncWatch2">Sync</button><button class="btn danger" id="clearTarget2">Remove</button></div>
+    <div class="row"><span class="k">Watch ID</span><code id="tId2">—</code></div>
+    <div class="row"><label class="k" for="name2">Name</label><input class="name-input" type="text" id="name2" maxlength="19" autocomplete="off" spellcheck="false" placeholder="Watch 2"><button class="btn sec" id="saveName2">Save</button></div>
+    <div class="actions"><button class="btn danger" id="unbondBtn">Forget all Bluetooth bonds</button></div>
     <div class="msg" id="tMsg"></div>
   </div>
   <div class="card">
     <h2>Nearby Garmin devices</h2>
-    <div class="sub" style="margin-bottom:6px">Put the watch in pairing mode, tap it here, then enter the PIN it shows.</div>
+    <div class="sub" style="margin-bottom:6px">Put the new watch in Pair Phone mode, then keep this tab open for a few seconds while it searches. The first watch can remain connected. The bridge syncs each watch in turn.</div>
     <div class="list" id="nearList"><div class="meta">Scanning…</div></div>
   </div>
 </section>
@@ -158,14 +165,42 @@ a{color:var(--acc)}
 
 <section id="settings">
   <div class="card">
+    <h2>Watch weather</h2>
+    <div class="sub">The bridge refreshes its configured forecast over Wi-Fi and sends it to connected watches. An acknowledgement does not confirm that the Weather glance can display it.</div>
+    <div class="row"><span class="k">Forecast</span><span id="weatherForecast">—</span></div>
+    <div class="row"><span class="k">Watch</span><span id="weatherWatch">—</span></div>
+    <div class="actions"><button class="btn sec" id="weatherRefresh">Refresh forecast</button></div>
+    <div class="msg" id="weatherMsg"></div>
+    <div class="sub" style="margin-top:12px">Experimental bridge-only Garmin authentication may let the Weather glance request this forecast. Enabling it can invalidate Garmin app credentials; restoring Garmin Connect may require a factory reset. Enable only for a watch you intend to keep paired to this bridge.</div>
+    <div class="actions"><button class="btn sec" id="authWatch1">Enable for Watch 1</button><button class="btn sec" id="authWatch2">Enable for Watch 2</button></div>
+    <div class="msg" id="authMsg"></div>
+  </div>
+  <div class="card">
+    <h2>FIT delivery</h2>
+    <div class="sub">A completed FIT is sent as a raw HTTP POST with its saved watch ID. The optional webhook receives JSON. Rejected files stay stored; temporary failures retry with backoff.</div>
+    <label class="f" for="postUrl">FIT upload URL (optional)</label>
+    <input type="text" id="postUrl" placeholder="https://server.example/upload" autocapitalize="none" autocomplete="off">
+    <label class="f" for="hookUrl">Webhook URL (optional)</label>
+    <input type="text" id="hookUrl" placeholder="https://server.example/notify" autocapitalize="none" autocomplete="off">
+    <label class="f" for="uploadToken">Bearer token (leave blank to keep saved token)</label>
+    <input type="password" id="uploadToken" autocomplete="new-password">
+    <div class="actions"><button class="btn" id="uploadSave">Save delivery settings</button><button class="btn sec" id="uploadRetry">Retry rejected files</button></div>
+    <div class="row"><span class="k">Delivery</span><span id="uploadState">—</span></div>
+    <div class="row"><span class="k">Last file</span><span id="uploadFile">—</span></div>
+    <div class="msg" id="uploadMsg"></div>
+    <div class="msg" id="importMsg"></div>
+    <div class="msg" id="goalMsg"></div>
+  </div>
+  <div class="card">
     <h2>Sync behaviour</h2>
     <label class="toggle"><span>Archive on watch after download<small>Marks files archived so the watch stops offering them. Garmin Connect will not see them afterwards.</small></span><input type="checkbox" data-cfg="archive"></label>
+    <label class="toggle"><span>Download sleep FIT files<small>Sends sleep files to the same FIT endpoint without enabling unrelated monitoring files.</small></span><input type="checkbox" data-cfg="sleep"></label>
     <label class="toggle"><span>Download all file types<small>Also pull monitoring, sleep and metrics files, not just activities.</small></span><input type="checkbox" data-cfg="alltypes"></label>
     <label class="toggle"><span>Dump files over serial<small>Debug aid: print each new file as base64 on the serial console.</small></span><input type="checkbox" data-cfg="autodump"></label>
   </div>
   <div class="card">
     <h2>Watch web requests</h2>
-    <div class="sub" style="margin-bottom:8px">Apps that ask the watch's “phone” to make web requests are served by this device over Wi-Fi.</div>
+    <div class="sub" style="margin-bottom:8px">Apps already installed on the watch can ask this device to make web requests over Wi-Fi. This bridge does not set up Garmin Connect or install Connect IQ apps. Use Garmin Connect on a phone or Garmin Express over USB to install apps first.</div>
     <h2 style="margin-top:14px">Recent requests</h2>
     <table id="reqLog"><tr><td class="meta">None yet.</td></tr></table>
   </div>
@@ -190,8 +225,15 @@ const post=(path,body)=>api(path,{method:'POST',headers:{'Content-Type':'applica
 const fmtB=n=>n<1024?n+' B':n<1048576?(n/1024).toFixed(1)+' KB':(n/1048576).toFixed(2)+' MB';
 const fmtT=(u,tz)=>u?new Date((u+tz)*1000).toISOString().replace('T',' ').slice(0,19):'not set';
 const chip=(t,c)=>`<span class="chip ${c||''}">${t}</span>`;
+const esc=t=>String(t).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const setMsg=(id,t,c)=>{const e=$(id);e.textContent=t||'';e.className='msg '+(c||'')};
-let S=null, tabChosen=false, autoTime=false;
+let S=null, tabChosen=false, autoTime=false, uploadFormInit=false;
+function watchNameForm(slot, addr, name){
+ const input=$('name'+slot), save=$('saveName'+slot);
+ if(input.dataset.addr!==addr){input.dataset.addr=addr;input.dataset.dirty='';input.value=name||''}
+ else if(!input.dataset.dirty&&document.activeElement!==input)input.value=name||'';
+ input.disabled=!addr;save.disabled=!addr;
+}
 
 function show(t){document.querySelectorAll('section').forEach(s=>s.classList.toggle('on',s.id===t));
  document.querySelectorAll('#tabs button').forEach(b=>b.classList.toggle('on',b.dataset.t===t));
@@ -206,8 +248,9 @@ function render(s){
  $('apBanner').style.display=f.state!=='connected'?'block':'none';
  $('pinCard').style.display=w.need_pin?'block':'none';
  $('wLink').innerHTML=!w.have_target?chip('no watch selected','warn'):w.ready?chip('connected','ok'):w.connected?chip('connecting…','warn'):chip('searching','warn');
- $('wAddr').textContent=w.target||'—';
- $('wLast').textContent=y.last?fmtT(y.last,s.time.tz):'—';
+ $('wAddr').textContent=w.active===1?(w.name1||'Watch 1')+' · '+w.target:w.active===2?(w.name2||'Watch 2')+' · '+w.target2:'—';
+ const last=w.active===2?y.last2:y.last;
+ $('wLast').textContent=last?fmtT(last,s.time.tz):'—';
  $('prog').style.display=y.file?'block':'none';
  if(y.file){$('pFile').textContent=y.file;const p=y.size?Math.round(100*y.off/y.size):0;$('pPct').textContent=p+'% ('+fmtB(y.off)+' / '+fmtB(y.size)+')';$('pBar').style.width=p+'%'}
  $('wRun').textContent=y.running?'syncing…':`${y.ok} new, ${y.skip} already stored, ${y.fail} failed`;
@@ -219,6 +262,27 @@ function render(s){
  $('sClock').textContent=fmtT(s.time.unix,s.time.tz);
  $('dUp').textContent=Math.floor(s.uptime/3600)+'h '+Math.floor(s.uptime/60)%60+'m · '+s.fw;
  $('tAddr').textContent=w.target||'none';
+ $('tAddr2').textContent=w.target2||'none';
+ $('tId1').textContent=w.id1||'—';
+ $('tId2').textContent=w.id2||'—';
+ watchNameForm(1,w.target,w.name1);watchNameForm(2,w.target2,w.name2);
+ $('clearTarget').disabled=!w.target;
+ $('clearTarget2').disabled=!w.target2;
+ $('syncWatch1').disabled=!w.target;
+ $('syncWatch2').disabled=!w.target2;
+ const up=s.upload;
+ if(!uploadFormInit){$('postUrl').value=up.post_url;$('hookUrl').value=up.webhook_url;uploadFormInit=true}
+ $('uploadState').textContent=(up.busy?'sending · ':'')+`${up.pending} pending · ${up.blocked} rejected · ${up.unassigned} without owner · ${up.retrying} retrying · ${up.held} other types held`;
+ $('uploadFile').textContent=up.last_file||'—';
+ if(up.error)setMsg('uploadMsg',up.error,'bad');
+ setMsg('importMsg',up.import_error||'',up.import_error?'bad':'');
+ setMsg('goalMsg',up.goal_error||'',up.goal_error?'bad':'');
+ const wx=s.weather;
+ $('weatherForecast').textContent=wx.fetching?'Fetching forecast…':wx.ready?`Updated ${fmtT(wx.fetched,s.time.tz)}`:'Waiting for forecast';
+ $('weatherWatch').textContent=wx.watch?(wx.watch_slot?`Watch ${wx.watch_slot}: `:'')+wx.watch:'Waiting for watch connection';
+ $('authWatch1').textContent=wx.auth1?'Disable for Watch 1':'Enable for Watch 1';
+ $('authWatch2').textContent=wx.auth2?'Disable for Watch 2':'Enable for Watch 2';
+ setMsg('weatherMsg',wx.error,wx.error?'bad':'');
  $('wState').innerHTML=chip(f.state,f.state==='connected'?'ok':f.state==='failed'?'bad':'warn')+(f.state==='failed'&&f.reason?` <span class="meta">reason ${f.reason}${f.reason===15||f.reason===2?' – wrong password?':''}</span>`:'');
  $('wSsid').textContent=f.ssid||'—'; $('wIp').textContent=f.ip||'—';
  $('wAp').innerHTML=f.ap?chip(f.ap_ssid+' · '+f.ap_clients+' client(s)','warn'):chip('off');
@@ -238,26 +302,62 @@ $('oaSend').onclick=async()=>{const r=await post('/api/oauth',{result:$('oaRes')
 async function poll(){try{render(await api('/api/status'))}catch(e){$('hdr').textContent='device unreachable – retrying…'}setTimeout(poll,connecting?1500:2500)}
 
 $('syncBtn').onclick=async()=>{await post('/api/sync');setMsg('ovMsg','Sync requested.')};
+$('syncWatch1').onclick=async()=>{const r=await post('/api/sync',{slot:1});setMsg('tMsg',r.ok?'Switching to Watch 1 and syncing…':r.msg,r.ok?'ok':'bad')};
+$('syncWatch2').onclick=async()=>{const r=await post('/api/sync',{slot:2});setMsg('tMsg',r.ok?'Switching to Watch 2 and syncing…':r.msg,r.ok?'ok':'bad')};
+$('weatherRefresh').onclick=async()=>{await post('/api/weather/refresh');setMsg('weatherMsg','Refreshing…')};
+for(const slot of [1,2]) $('authWatch'+slot).onclick=async()=>{
+ const enabled=!S?.weather?.['auth'+slot];
+ if(enabled&&!confirm('Enable experimental Garmin authentication for Watch '+slot+'? Garmin Connect credentials may become invalid and returning to the official app may require a factory reset.'))return;
+ const r=await post('/api/weather/auth',{slot,enabled});
+ setMsg('authMsg',r.msg,r.ok?'ok':'bad');
+ if(r.ok&&S?.weather)S.weather['auth'+slot]=enabled;
+};
 $('discBtn').onclick=async()=>{await post('/api/watch/disconnect');setMsg('ovMsg','Reconnecting…')};
 $('pinSend').onclick=async()=>{const v=$('pin').value;if(!v)return;const r=await post('/api/pin',{pin:+v});setMsg('pinMsg',r.ok?'PIN sent.':r.msg,r.ok?'ok':'bad')};
 
 async function loadFiles(){
  try{const l=(await api('/api/files')).sort((a,b)=>b.name.localeCompare(a.name));
-  $('fileTable').innerHTML=l.length?l.map(f=>`<tr><td class="n"><a href="/files/${f.name}">${f.name}</a></td><td class="r">${fmtB(f.size)}</td><td class="r"><button class="btn danger" data-del="${f.name}">Delete</button></td></tr>`).join(''):'<tr><td class="meta">No files yet.</td></tr>';
+  $('fileTable').innerHTML=l.length?l.map(f=>{
+   const w=S?.watch, label=f.watch_id?(f.watch_id===w?.id1?(w.name1||'Watch 1'):f.watch_id===w?.id2?(w.name2||'Watch 2'):'Watch ID')+' · '+f.watch_id:'Owner unknown';
+   const status=f.blocked_http?`<span class="chip bad">HTTP ${f.blocked_http} rejected</span>`:'';
+   return `<tr><td class="n"><a href="/files/${esc(f.name)}">${esc(f.name)}</a><div class="meta">${esc(label)} ${status}</div></td><td class="r">${fmtB(f.size)}</td><td class="r">${f.watch_id?'':`<button class="btn sec" data-own="${esc(f.name)}">Set owner</button> `}<button class="btn danger" data-del="${esc(f.name)}">Delete</button></td></tr>`
+  }).join(''):'<tr><td class="meta">No files yet.</td></tr>';
  }catch(e){setMsg('fMsg','Could not load files','bad')}}
-$('fileTable').onclick=async e=>{const n=e.target.dataset.del;if(n&&confirm('Delete '+n+'?')){await api('/api/files?name='+encodeURIComponent(n),{method:'DELETE'});loadFiles()}};
+$('fileTable').onclick=async e=>{
+ const own=e.target.dataset.own;
+ if(own){const id=prompt('Enter the confirmed full Watch ID for '+own+'. IDs are shown on the Watch tab.','');if(id===null)return;
+  const r=await post('/api/files/owner',{name:own,watch_id:id.trim()});setMsg('fMsg',r.ok?'Owner saved. The file is ready for delivery.':r.msg,r.ok?'ok':'bad');if(r.ok)loadFiles();return}
+ const n=e.target.dataset.del;if(n&&confirm('Delete '+n+'?')){await api('/api/files?name='+encodeURIComponent(n),{method:'DELETE'});loadFiles()}};
 $('fRefresh').onclick=loadFiles;
 $('fDelAll').onclick=async()=>{if(confirm('Delete ALL stored files from the device?')){await api('/api/files?name=all',{method:'DELETE'});setTimeout(loadFiles,800)}};
 
 async function loadNear(){
  try{const l=await api('/api/watch/nearby');
-  $('nearList').innerHTML=l.length?l.map(d=>`<div class="item" data-addr="${d.addr}"><span>${d.name||'Garmin device'}<div class="meta">${d.addr}</div></span><span class="meta">${d.rssi} dBm</span></div>`).join(''):'<div class="meta">No Garmin devices seen. Make sure Bluetooth is on and the watch is awake.</div>';
+  $('nearList').innerHTML=l.length?l.map(d=>`<div class="item" data-addr="${esc(d.addr)}"><span>${esc(d.name||'Garmin device')}<div class="meta">${esc(d.addr)}</div></span><span class="meta">${d.rssi} dBm</span></div>`).join(''):'<div class="meta">Searching… Keep the new watch in Pair Phone mode.</div>';
  }catch(e){}}
 $('nearList').onclick=async e=>{const it=e.target.closest('.item');if(!it)return;
- if(confirm('Use '+it.dataset.addr+' as the watch?')){const r=await post('/api/watch/target',{addr:it.dataset.addr});setMsg('tMsg',r.ok?'Watch selected. If it asks for a PIN, enter it on the Overview tab.':r.msg,r.ok?'ok':'bad');if(r.ok)show('overview')}};
+ if(confirm('Add '+it.dataset.addr+' as a watch?')){const r=await post('/api/watch/target',{addr:it.dataset.addr});setMsg('tMsg',r.ok?'Watch added. If it asks for a PIN, enter it on the Overview tab.':r.msg,r.ok?'ok':'bad');if(r.ok)show('overview')}};
 setInterval(()=>{if($('watch').classList.contains('on'))loadNear()},4000);
 $('unbondBtn').onclick=async()=>{if(confirm('Forget the Bluetooth bond? The watch will ask for a PIN again.')){await post('/api/watch/unbond');setMsg('tMsg','Bond removed.','ok')}};
-$('clearTarget').onclick=async()=>{if(confirm('Stop connecting to this watch?')){await post('/api/watch/target',{addr:''});setMsg('tMsg','Cleared.','ok')}};
+$('clearTarget').onclick=async()=>{if(confirm('Remove watch 1?')){await post('/api/watch/remove',{slot:0});setMsg('tMsg','Watch 1 removed.','ok')}};
+$('clearTarget2').onclick=async()=>{if(confirm('Remove watch 2?')){await post('/api/watch/remove',{slot:1});setMsg('tMsg','Watch 2 removed.','ok')}};
+for(const slot of [1,2]){
+ const input=$('name'+slot);
+ input.oninput=()=>input.dataset.dirty='1';
+ $('saveName'+slot).onclick=async()=>{
+  const name=input.value.trim();
+  const r=await post('/api/watch/name',{slot:slot-1,name});
+  setMsg('tMsg',r.ok?'Watch name saved.':r.msg,r.ok?'ok':'bad');
+  if(r.ok){input.value=name;input.dataset.dirty=''}
+ };
+}
+
+$('uploadSave').onclick=async()=>{
+ const r=await post('/api/upload/config',{post_url:$('postUrl').value.trim(),webhook_url:$('hookUrl').value.trim(),token:$('uploadToken').value});
+ setMsg('uploadMsg',r.ok?'Saved. Pending FIT files will be retried.':r.msg,r.ok?'ok':'bad');
+ if(r.ok)$('uploadToken').value='';
+};
+$('uploadRetry').onclick=async()=>{const r=await post('/api/upload/retry');setMsg('uploadMsg',r.ok?'Retry requested. Rejected files remain stored until accepted.':r.msg,r.ok?'ok':'bad')};
 
 function drawNets(l){$('apList').innerHTML=l.length?l.map(n=>`<div class="item" data-ssid="${n.ssid.replace(/"/g,'&quot;')}"><span>${n.ssid.replace(/</g,'&lt;')}</span><span class="meta">${n.secure?'🔒 ':''}${n.rssi} dBm</span></div>`).join(''):'<div class="meta">No networks found yet.</div>'}
 let scanTimer=null;

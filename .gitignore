@@ -1,4 +1,9 @@
 build/
+build-cardputer/
+build-classic/
+build-devkitc1/
+dist/
+.DS_Store
 sdkconfig
 sdkconfig.old
 managed_components/
@@ -6,3 +11,7 @@ dependencies.lock
 *.log
 __pycache__/
 ref/
+.local/
+connectiq/runclub-bridge/build/
+.env
+.env.*

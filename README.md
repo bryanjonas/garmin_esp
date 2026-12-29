@@ -1,112 +1,82 @@
-# garmin_esp
+# Garmin ESP
 
-An ESP32 firmware that stands in for your phone as a Garmin watch's companion device. It pairs with the watch over Bluetooth LE, speaks Garmin's Multi-Link/GFDI protocol, and automatically downloads your activity files (`.fit`) to on-board flash. You can then fetch them from a built-in web UI. It can also proxy the watch's Connect IQ web requests over Wi-Fi.
+Garmin ESP is an unofficial Bluetooth LE companion for Garmin watches. It stores activity FIT files on an ESP32 and can send them to RunClub or another HTTP endpoint. Pairing and FIT sync have been tested with the Forerunner 935 and the newer Forerunner 70 GPS smartwatch; the older ANT-only FR70 is not supported.
 
-Developed and tested against a **Garmin Forerunner 935** only. Other watches that speak the same protocol may work, but nothing else has been tried.
+## Hardware and firmware
 
-> **Status: experimental hobby project.** It works end to end for the author's setup (see [What works](#what-works)), but it is unofficial, has no authentication on its web UI, and is not affiliated with or endorsed by Garmin.
+`main` targets the **ESP32-S3-DevKitC-1-N16R8** (16 MB flash, 8 MB octal PSRAM). It stores FIT files in an 11 MB internal SPIFFS partition and does not need an SD card. The classic 4 MB ESP32 also builds from `main`; use the `cardputer-adv-launcher` branch for the M5Stack Cardputer ADV and its M5 Launcher app.
 
-## Features
+### Build and flash the DevKit
 
-- **BLE pairing and bonding.** The ESP32 acts as the BLE central. You read the PIN off the watch screen and enter it in the web UI or on the serial console. The bond persists across reboots.
-- **Automatic activity sync.** It syncs on connect, whenever the watch announces a new file, and every 10 minutes. Each download is CRC-checked per chunk. Files are stored in SPIFFS as `<type>_<timestamp>_<index>.fit` and deduplicated by name and size.
-- **Optional archiving.** It can mark files as archived on the watch after a verified download. This is off by default.
-- **Web UI.** Lets you list and download files, trigger a sync, choose which watch to bond with, enter the PIN, configure Wi-Fi and change settings.
-- **Wi-Fi provisioning.** With no saved network the device opens a captive-portal hotspot (`GarminESP-XXXX`) so you can pick your network from a phone.
-- **Web-request proxy.** Connect IQ web requests (GFDI protobuf `HttpService`) are executed by the ESP32 over HTTP/HTTPS, and the responses are converted back to Garmin's JSON encoding.
-
-## What works
-
-Verified on a real Forerunner 935:
-
-- Pairing, bond reuse, Multi-Link GFDI, and the file directory listing.
-- FIT download with CRC checking, SPIFFS storage, deduplication and the archive flag.
-- Auto-sync and the reconnect loop. A real activity was synced automatically and decoded with [fitparse](https://github.com/dtcooper/python-fitparse).
-- The Wi-Fi captive portal and provisioning flow, and the web UI.
-- The web-request proxy against real HTTPS and LAN HTTP endpoints, using the built-in `pbtest` self-test (not yet with a real watch app).
-
-Not yet done or not yet proven:
-
-- A real Connect IQ app (for example HassControl) making a request through the proxy. OAuth-style login requests are **not** supported, so use a long-lived access token in the app's settings.
-- Uploading FIT files to a remote service (S3/HTTP), OTA updates, and web UI authentication.
-
-## Hardware
-
-- A classic ESP32 board. It was developed on an ESP32-D0WDQ6 with 4 MB flash, no PSRAM and a CH340 USB-serial chip.
-- A supported Garmin watch with its other sync paths (Garmin Connect on your phone, Wi-Fi sync) turned off. If another device syncs first, the watch may hand the activity to it and the ESP32 will not see it.
-
-## Build and flash
-
-You need [ESP-IDF](https://docs.espressif.com/projects/esp-idf/en/latest/esp32/get-started/) v5.4.x.
+Use ESP-IDF v5.4.1, or build with Docker:
 
 ```sh
-. ~/esp/esp-idf/export.sh
-idf.py build
-idf.py -p /dev/ttyUSB0 flash
+tools/build-devkitc1-docker.sh
 ```
 
-### Prebuilt firmware
+The Docker build writes the merged flash image, individual binaries and SHA-256 checksums to `dist/`. GitHub Actions also builds DevKit and classic ESP32 firmware; download the matching workflow artifact or release asset.
 
-GitHub Actions builds every push and pull request (`.github/workflows/build.yml`) and uploads the firmware as a workflow artifact. Pushing a tag such as `v0.1.0` also publishes a GitHub release containing `garmin_esp-merged.bin` and the individual images. Flash the merged image to a 4 MB ESP32 at offset 0:
+For a first-time DevKit installation, replace `PORT` with the USB Serial/JTAG device (for example `/dev/cu.usbmodem…` on macOS or `/dev/ttyACM0` on Linux):
 
 ```sh
-esptool.py --chip esp32 write_flash 0x0 garmin_esp-merged.bin
+python -m esptool --chip esp32s3 --port PORT write_flash \
+  0x0 dist/garmin_esp-esp32s3-devkitc1-n16r8-merged.bin
 ```
 
-### Layout
+To update an existing DevKit installation with the same partition table, flash only the app at `0x10000`. This keeps saved Wi-Fi settings, bonds and FIT files:
 
-The flash layout is in `partitions.csv`: a 1.5 MB app partition and about 2.4 MB of SPIFFS for activity files. The console runs on UART0 at 460800 baud and BLE uses NimBLE in central-only mode (see `sdkconfig.defaults`).
+```sh
+python -m esptool --chip esp32s3 --port PORT write_flash \
+  0x10000 dist/garmin_esp-esp32s3-devkitc1-n16r8-app.bin
+```
 
-## Getting started
+For a native build from a fresh checkout, run `idf.py set-target esp32s3` then `idf.py build`. Use `esp32` for the classic board; use a separate build directory and `sdkconfig` when switching boards.
 
-1. Flash the firmware and power the board.
-2. Join the `GarminESP-XXXX` hotspot from a phone. It is open, and the captive portal should open the UI. Choose your Wi-Fi network on the **Wi-Fi** tab.
-3. Open the UI at the device's IP address, which is shown in the header.
-4. Put the watch in pairing mode and select it as the target, then enter the PIN shown on the watch screen.
-5. Once paired, sync runs automatically. Download files from the **Files** tab.
+## Pair a watch and sync
 
-> **Security note:** the web UI has no authentication and the provisioning hotspot is open. Don't expose the device to untrusted networks.
+1. Join the `GarminESP-XXXX` setup hotspot and open `http://192.168.4.1/` if the captive portal does not open. Select your Wi-Fi network on the **Wi-Fi** tab.
+2. Open the bridge at its new LAN address. You can find it in the serial console with `wifi info`.
+3. Put the watch in **Pair Phone** mode. Select it on the **Watch** tab and enter the PIN shown on the watch. Repeat for a second watch if needed. Garmin Connect or watch Wi-Fi can pick up new files before the bridge, so disable those sync paths while testing.
+4. The bridge checks for new FIT files after connecting. Use the watch's **Sync** button for a manual check and **Files** to download the results.
 
-## Serial console
+On the DevKit, blue means scanning, blinking green means a sync is running, and solid green or red briefly indicates sync success or failure. The bridge disconnects after a sync and resumes scanning. The LED reports **watch-to-bridge sync**; RunClub delivery happens separately over Wi-Fi.
 
-Commands can be typed at the console (460800 baud) or sent through the web UI:
+The bridge validates downloads, retains two watch bonds, and uses a persistent Watch ID and `.wid` owner record to keep files associated with the correct watch. The web UI has no authentication; use it on a trusted network.
+
+## Deliver FIT files
+
+In **Settings → FIT delivery**, configure a raw FIT upload URL, an optional JSON notification webhook, or both. Raw uploads use `Content-Type: application/vnd.ant.fit`, `X-FIT-Filename`, `X-Watch-ID`, and an optional bearer token. Delivery retries can happen after network failures or reboot; receivers should deduplicate.
+
+For RunClub:
+
+1. Set the upload URL to your RunClub base URL plus `/api/v1/hub/activities`. Enter your hub token and leave the webhook blank.
+2. In RunClub, map each full **Watch ID** to the appropriate runner. Older FIT files may need **Set owner** in the bridge's **Files** tab. Assign an owner only if you know which watch produced the file.
+3. Enable **Download sleep FIT files** if you want sleep imports. Other monitoring FITs are held on the bridge.
+
+RunClub's HTTP `202` means the server accepted a new import; `200` means it already had the file. Import processing is tracked separately. Look in **Files** or **Settings** for pending or rejected deliveries, and use **Retry rejected files** after correcting a token or watch mapping. The optional [RunClub Bridge Connect IQ widget](connectiq/runclub-bridge/README.md) shows the watch owner's weekly goal.
+
+## Network diagnostics over USB
+
+Open the DevKit's USB Serial/JTAG console at 115200 baud (the classic ESP32 uses UART0 at 460800 baud). Enter one command per line:
 
 | Command | Purpose |
 | --- | --- |
-| `pin N` | Enter the pairing PIN |
-| `unbond`, `disc` | Clear bonds, disconnect |
-| `target ADDR`, `near` | Set the watch address, list nearby BLE devices |
-| `sync`, `status` | Start a sync, show link status |
-| `ls`, `get NAME OFF LEN`, `dump NAME`, `rm NAME\|all` | Inspect and manage stored files |
-| `archive 0\|1`, `alltypes 0\|1`, `autodump 0\|1` | Settings (persisted in NVS) |
-| `wifi ap\|forget\|connect SSID PASS\|scan\|info` | Wi-Fi management (`wifi ap 1` forces the hotspot on) |
-| `pbtest URL [post]` | Run a proxy request without a watch |
-| `time UNIX TZ_SECONDS` | Set the clock |
+| `wifi info` | Show Wi-Fi state, IP address, DNS server and DHCP mode |
+| `wifi static IP NETMASK GATEWAY DNS` | Save a static IPv4 configuration for the saved Wi-Fi network and reboot |
+| `wifi dhcp` | Restore DHCP and reboot |
+| `wifi dnscheck HOSTNAME` | Resolve a hostname through the system resolver |
+| `wifi dnswire HOSTNAME` | Send a DNS query directly to the configured resolver |
+| `wifi tcpcheck IP PORT` | Test a TCP connection without DNS |
+| `wifi host HOSTNAME IP` | On DevKit, save one local hostname-to-IPv4 mapping and reboot |
+| `wifi host clear` | Remove the local mapping and reboot |
+| `status`, `ls` | Show BLE/sync state and list local files |
 
-## Repository layout
+A router-side DHCP reservation does not disable the ESP's DHCP client. Use `wifi static` only with an address reserved for this board or excluded from the DHCP pool. If the RunClub IP is reachable but DNS is unreliable, `wifi host` can pin your RunClub hostname to its server IP while preserving the HTTP hostname used by a reverse proxy. Use a stable server address and update or clear the mapping if it changes.
 
-| Path | Contents |
-| --- | --- |
-| `main/main.c` | BLE link and pairing, Multi-Link, GFDI dispatch, sync state machine, SPIFFS storage, console |
-| `main/gfdi.[ch]` | CRC16, Garmin COBS framing, stream decoder, message builder |
-| `main/pbhttp.[ch]`, `main/garmin_json.[ch]` | Protobuf `HttpService` handling and Garmin JSON codec |
-| `main/wifi_mgr.[ch]` | Station/hotspot management, captive portal DNS, credential storage |
-| `main/webui.[ch]`, `main/web/index.html` | HTTP API and the single-page UI |
-| `tools/` | Host-side helpers (below) |
+## Experimental features
 
-### Host tools
-
-- `tools/serialhub.py LOG FIFO [--reset]` owns the serial port, logs output to a file, accepts commands through a FIFO (`echo "pin 123456" > FIFO`) and sets the ESP32's clock. Stop it before flashing.
-- `tools/fetch.py LOG FIFO OUTDIR [name...]` pulls stored files over the console with per-chunk CRC and retry, then validates the FIT structure.
-- `tools/extract.py LOG OUTDIR` reassembles files dumped to a serial log and validates them.
-- `tools/lg.sh LOG [n]` shows a readable tail of the log.
-- `tools/decode_pbresp.py HEX` decodes a `pbtest` response. It expects the `test_gjson` binary built at `/tmp/test_gjson`.
-- `tools/test_gfdi.c` and `tools/test_gjson.c` are host-side tests for the framing and JSON codecs. Compile them with a C compiler against `main/gfdi.c` and `main/garmin_json.c`. The JSON test needs cJSON.
+The bridge proxies supported Connect IQ web requests. It does not install Connect IQ apps over BLE or replace Garmin Connect setup. The weather integration uses a fixed example location; change the location settings in [`main/weather.h`](main/weather.h) before building if you use it. A watch acknowledging a FIT weather message does not guarantee its Weather glance can display it.
 
 ## Credits and licence
 
-The protocol knowledge here comes from the [Gadgetbridge](https://codeberg.org/Freeyourgadget/Gadgetbridge) project (AGPL-3.0), in particular its Garmin support code and `.proto` definitions. Gadgetbridge is not included in this repository; see its source if you want to dig into the protocol.
-
-This project is licensed under the [GNU Affero General Public License v3.0](LICENSE).
-
-Garmin, Forerunner, Garmin Connect and Connect IQ are trademarks of Garmin Ltd. This project is not affiliated with Garmin.
+Garmin protocol support draws on [Gadgetbridge](https://codeberg.org/Freeyourgadget/Gadgetbridge). This project is licensed under the [GNU Affero General Public License v3.0](LICENSE) and is not affiliated with Garmin.

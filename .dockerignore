@@ -1,0 +1,13 @@
+.git
+.env
+.env.*
+.local
+build
+build-*
+dist
+managed_components
+sdkconfig
+sdkconfig.old
+connectiq/runclub-bridge/build
+__pycache__
+*.log

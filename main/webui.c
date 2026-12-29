@@ -12,14 +12,16 @@
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "esp_system.h"
-#include "esp_spiffs.h"
+#include "storage.h"
+#include "upload.h"
+#include "weather.h"
 #include "esp_timer.h"
 #include "cJSON.h"
 
 extern const char index_html_start[] asm("_binary_index_html_start");
 extern const char index_html_end[]   asm("_binary_index_html_end");
 
-#define FW_VERSION "0.3.0"
+#define FW_VERSION "0.7.1"
 
 /* ------------------------------------------------------------ helpers */
 static esp_err_t send_json(httpd_req_t *r, cJSON *j)
@@ -99,14 +101,22 @@ static esp_err_t h_status(httpd_req_t *r)
     cJSON_AddBoolToObject(wa, "have_target", s.have_target);
     cJSON_AddStringToObject(wa, "target", s.target);
     cJSON_AddNumberToObject(wa, "mtu", s.mtu);
+    cJSON_AddStringToObject(wa, "target2", s.target2);
+    cJSON_AddStringToObject(wa, "name1", s.name1);
+    cJSON_AddStringToObject(wa, "name2", s.name2);
+    cJSON_AddStringToObject(wa, "id1", s.id1);
+    cJSON_AddStringToObject(wa, "id2", s.id2);
+    cJSON_AddNumberToObject(wa, "active", s.active_watch);
+    cJSON_AddBoolToObject(wa, "target2_saved", s.target2_saved);
     cJSON *sy = cJSON_AddObjectToObject(j, "sync");
     cJSON_AddBoolToObject(sy, "running", s.sync_running);
     cJSON_AddNumberToObject(sy, "ok", s.stat_ok); cJSON_AddNumberToObject(sy, "fail", s.stat_fail); cJSON_AddNumberToObject(sy, "skip", s.stat_skip);
     cJSON_AddStringToObject(sy, "file", s.cur_file);
     cJSON_AddNumberToObject(sy, "off", s.cur_off); cJSON_AddNumberToObject(sy, "size", s.cur_size);
     cJSON_AddNumberToObject(sy, "last", s.last_sync_unix);
+    cJSON_AddNumberToObject(sy, "last2", s.last_sync_unix2);
     cJSON *cf = cJSON_AddObjectToObject(j, "cfg");
-    cJSON_AddBoolToObject(cf, "archive", s.cfg_archive); cJSON_AddBoolToObject(cf, "alltypes", s.cfg_all_types); cJSON_AddBoolToObject(cf, "autodump", s.cfg_auto_dump);
+    cJSON_AddBoolToObject(cf, "archive", s.cfg_archive); cJSON_AddBoolToObject(cf, "sleep", s.cfg_sleep); cJSON_AddBoolToObject(cf, "alltypes", s.cfg_all_types); cJSON_AddBoolToObject(cf, "autodump", s.cfg_auto_dump);
     cJSON *tm = cJSON_AddObjectToObject(j, "time");
     cJSON_AddBoolToObject(tm, "set", s.time_set); cJSON_AddNumberToObject(tm, "unix", s.unix_now); cJSON_AddNumberToObject(tm, "tz", (int32_t)s.tz_offset);
     cJSON *wf = cJSON_AddObjectToObject(j, "wifi");
@@ -114,22 +124,75 @@ static esp_err_t h_status(httpd_req_t *r)
     cJSON_AddStringToObject(wf, "state", st[w.sta]); cJSON_AddStringToObject(wf, "ssid", w.ssid); cJSON_AddStringToObject(wf, "ip", w.ip);
     cJSON_AddNumberToObject(wf, "rssi", w.rssi); cJSON_AddNumberToObject(wf, "reason", w.fail_reason); cJSON_AddBoolToObject(wf, "saved", w.saved);
     cJSON_AddBoolToObject(wf, "ap", w.ap_active); cJSON_AddStringToObject(wf, "ap_ssid", w.ap_ssid); cJSON_AddNumberToObject(wf, "ap_clients", w.ap_clients);
-    size_t total = 0, used = 0; esp_spiffs_info("storage", &total, &used);
+    uint64_t total = 0, used = 0; storage_info(&total, &used);
     cJSON *sg = cJSON_AddObjectToObject(j, "storage");
     cJSON_AddNumberToObject(sg, "total", total); cJSON_AddNumberToObject(sg, "used", used);
+    upload_status_t u; upload_get_status(&u);
+    cJSON *up = cJSON_AddObjectToObject(j, "upload");
+    cJSON_AddStringToObject(up, "post_url", u.post_url);
+    cJSON_AddStringToObject(up, "webhook_url", u.webhook_url);
+    cJSON_AddStringToObject(up, "last_file", u.last_file);
+    cJSON_AddStringToObject(up, "error", u.last_error);
+    cJSON_AddStringToObject(up, "import_error", u.import_error);
+    cJSON_AddStringToObject(up, "goal_error", u.goal_error);
+    cJSON_AddNumberToObject(up, "pending", u.pending);
+    cJSON_AddNumberToObject(up, "delivered", u.delivered);
+    cJSON_AddNumberToObject(up, "blocked", u.blocked);
+    cJSON_AddNumberToObject(up, "unassigned", u.unassigned);
+    cJSON_AddNumberToObject(up, "retrying", u.retrying);
+    cJSON_AddNumberToObject(up, "held", u.held);
+    cJSON_AddBoolToObject(up, "busy", u.busy);
+    cJSON_AddBoolToObject(up, "token_set", u.token_set);
+    weather_status_t ws; weather_get_status(&ws);
+    cJSON *wx = cJSON_AddObjectToObject(j, "weather");
+    cJSON_AddStringToObject(wx, "zip", WEATHER_ZIP);
+    cJSON_AddBoolToObject(wx, "ready", ws.ready);
+    cJSON_AddBoolToObject(wx, "fetching", ws.fetching);
+    cJSON_AddNumberToObject(wx, "fetched", ws.fetched_unix);
+    cJSON_AddNumberToObject(wx, "revision", ws.revision);
+    cJSON_AddNumberToObject(wx, "http", ws.http_status);
+    cJSON_AddStringToObject(wx, "error", ws.error);
+    cJSON_AddStringToObject(wx, "watch", ws.watch);
+    cJSON_AddNumberToObject(wx, "watch_slot", ws.watch_slot);
+    cJSON_AddNumberToObject(wx, "sent", ws.sent_unix);
+    cJSON_AddBoolToObject(wx, "auth1", pbhttp_auth_enabled(1));
+    cJSON_AddBoolToObject(wx, "auth2", pbhttp_auth_enabled(2));
     return send_json(r, j);
+}
+
+static esp_err_t h_weather_refresh(httpd_req_t *r)
+{
+    weather_refresh();
+    return send_ok(r, true, NULL);
+}
+
+static esp_err_t h_weather_auth(httpd_req_t *r)
+{
+    cJSON *j = read_json(r);
+    int slot = (int)jnum(j, "slot", 0);
+    bool enabled = jbool(j, "enabled");
+    cJSON_Delete(j);
+    if (slot < 1 || slot > 2) return send_ok(r, false, "Choose watch 1 or 2");
+    if (!pbhttp_auth_set(slot, enabled)) return send_ok(r, false, "Could not save authentication setting; check watch ID");
+    return send_ok(r, true, enabled ? "Experimental authentication enabled. Reconnect this watch to try weather." : "Authentication disabled");
 }
 
 /* ------------------------------------------------------------ files */
 static esp_err_t h_files(httpd_req_t *r)
 {
     cJSON *arr = cJSON_CreateArray();
-    DIR *d = opendir("/spiffs"); struct dirent *e;
+    DIR *d = opendir(STORAGE_FILES_PATH); struct dirent *e;
     while (d && (e = readdir(d))) {
-        char p[300]; struct stat st; snprintf(p, sizeof p, "/spiffs/%s", e->d_name);
+        size_t nl = strlen(e->d_name);
+        if (nl < 4 || strcmp(e->d_name + nl - 4, ".fit")) continue;
+        char p[300]; struct stat st; snprintf(p, sizeof p, STORAGE_FILES_PATH "/%s", e->d_name);
         if (stat(p, &st) != 0) continue;
         cJSON *o = cJSON_CreateObject();
         cJSON_AddStringToObject(o, "name", e->d_name); cJSON_AddNumberToObject(o, "size", st.st_size);
+        char owner[81] = "";
+        upload_file_get_owner(e->d_name, owner, sizeof owner);
+        cJSON_AddStringToObject(o, "watch_id", owner);
+        cJSON_AddNumberToObject(o, "blocked_http", upload_file_blocked_status(e->d_name));
         cJSON_AddItemToArray(arr, o);
     }
     if (d) closedir(d);
@@ -142,7 +205,7 @@ static esp_err_t h_file_get(httpd_req_t *r)
     char clean[40]; strlcpy(clean, name, sizeof clean);
     char *q = strchr(clean, '?'); if (q) *q = 0;
     if (!good_name(clean)) return httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "bad name");
-    char path[64]; snprintf(path, sizeof path, "/spiffs/%s", clean);
+    char path[64]; snprintf(path, sizeof path, STORAGE_FILES_PATH "/%s", clean);
     FILE *f = fopen(path, "rb");
     if (!f) return httpd_resp_send_err(r, HTTPD_404_NOT_FOUND, "no such file");
     char hdr[80]; snprintf(hdr, sizeof hdr, "attachment; filename=\"%s\"", clean);
@@ -163,12 +226,39 @@ static esp_err_t h_file_delete(httpd_req_t *r)
     if (httpd_req_get_url_query_str(r, q, sizeof q) == ESP_OK) httpd_query_key_value(q, "name", name, sizeof name);
     if (!strcmp(name, "all")) { app_command("rm all"); return send_ok(r, true, NULL); }
     if (!good_name(name)) return send_ok(r, false, "bad name");
-    char path[64]; snprintf(path, sizeof path, "/spiffs/%s", name);
-    return send_ok(r, unlink(path) == 0, NULL);
+    char path[64]; snprintf(path, sizeof path, STORAGE_FILES_PATH "/%s", name);
+    bool ok = unlink(path) == 0;
+    if (ok) upload_file_remove_sidecars(name);
+    return send_ok(r, ok, NULL);
+}
+
+static esp_err_t h_file_owner(httpd_req_t *r)
+{
+    cJSON *j = read_json(r);
+    if (!j) return send_ok(r, false, "bad json");
+    char name[40], id[81];
+    strlcpy(name, jstr(j, "name"), sizeof name);
+    strlcpy(id, jstr(j, "watch_id"), sizeof id);
+    cJSON_Delete(j);
+    if (!good_name(name) || !upload_watch_id_valid(id)) return send_ok(r, false, "invalid file or watch ID");
+    bool ok = upload_file_set_owner(name, id);
+    if (ok) upload_notify();
+    return send_ok(r, ok, ok ? NULL : "Could not save owner; existing owner cannot be changed");
 }
 
 /* ------------------------------------------------------------ watch control */
-static esp_err_t h_sync(httpd_req_t *r) { app_command("sync"); return send_ok(r, true, NULL); }
+static esp_err_t h_sync(httpd_req_t *r)
+{
+    cJSON *j = read_json(r);
+    int slot = (int)jnum(j, "slot", 0);
+    cJSON_Delete(j);
+    if (slot) {
+        bool ok = app_sync_watch(slot);
+        return send_ok(r, ok, ok ? NULL : "watch not saved");
+    }
+    app_command("sync");
+    return send_ok(r, true, NULL);
+}
 static esp_err_t h_disc(httpd_req_t *r) { app_disconnect(); return send_ok(r, true, NULL); }
 static esp_err_t h_unbond(httpd_req_t *r) { app_disconnect(); app_unbond(); return send_ok(r, true, NULL); }
 static esp_err_t h_pin(httpd_req_t *r)
@@ -182,6 +272,7 @@ static esp_err_t h_pin(httpd_req_t *r)
 }
 static esp_err_t h_nearby(httpd_req_t *r)
 {
+    app_discover_nearby();
     app_near_t n[8]; int c = app_nearby(n, 8);
     cJSON *arr = cJSON_CreateArray();
     for (int i = 0; i < c; i++) {
@@ -196,15 +287,55 @@ static esp_err_t h_target(httpd_req_t *r)
 {
     cJSON *j = read_json(r);
     if (!j) return send_ok(r, false, "bad json");
-    bool ok = app_set_target(jstr(j, "addr")); cJSON_Delete(j);
-    return send_ok(r, ok, ok ? NULL : "invalid address");
+    const char *addr = jstr(j, "addr");
+    bool ok = addr[0] ? app_add_target(addr) : app_remove_target(0);
+    cJSON_Delete(j);
+    return send_ok(r, ok, ok ? NULL : "invalid address, both slots full, or save failed");
 }
+static esp_err_t h_remove_target(httpd_req_t *r)
+{
+    cJSON *j = read_json(r);
+    if (!j) return send_ok(r, false, "bad json");
+    int slot = (int)jnum(j, "slot", -1);
+    cJSON_Delete(j);
+    return send_ok(r, app_remove_target(slot), NULL);
+}
+static esp_err_t h_watch_name(httpd_req_t *r)
+{
+    cJSON *j = read_json(r);
+    if (!j) return send_ok(r, false, "bad json");
+    int slot = (int)jnum(j, "slot", -1);
+    const char *name = jstr(j, "name");
+    bool ok = app_set_watch_name(slot, name);
+    cJSON_Delete(j);
+    return send_ok(r, ok, ok ? NULL : "Select a watch and use up to 19 letters, digits, spaces, - : / . or apostrophe");
+}
+
+static esp_err_t h_upload_config(httpd_req_t *r)
+{
+    cJSON *j = read_json(r);
+    if (!j) return send_ok(r, false, "bad json");
+    char post_url[193], webhook_url[193], token[129];
+    if (strlen(jstr(j, "post_url")) >= sizeof post_url ||
+        strlen(jstr(j, "webhook_url")) >= sizeof webhook_url ||
+        strlen(jstr(j, "token")) >= sizeof token) {
+        cJSON_Delete(j);
+        return send_ok(r, false, "URL or token too long");
+    }
+    strlcpy(post_url, jstr(j, "post_url"), sizeof post_url);
+    strlcpy(webhook_url, jstr(j, "webhook_url"), sizeof webhook_url);
+    strlcpy(token, jstr(j, "token"), sizeof token);
+    cJSON_Delete(j);
+    bool ok = upload_configure(post_url, webhook_url, token);
+    return send_ok(r, ok, ok ? NULL : "Invalid URL or save failed. RunClub needs a token, a LAN address, and an empty webhook URL.");
+}
+static esp_err_t h_upload_retry(httpd_req_t *r) { upload_retry_blocked(); return send_ok(r, true, NULL); }
 static esp_err_t h_config(httpd_req_t *r)
 {
     cJSON *j = read_json(r);
     if (!j) return send_ok(r, false, "bad json");
     const char *k = jstr(j, "key");
-    if (strcmp(k, "archive") && strcmp(k, "alltypes") && strcmp(k, "autodump")) { cJSON_Delete(j); return send_ok(r, false, "unknown key"); }
+    if (strcmp(k, "archive") && strcmp(k, "sleep") && strcmp(k, "alltypes") && strcmp(k, "autodump")) { cJSON_Delete(j); return send_ok(r, false, "unknown key"); }
     app_set_config(k, jbool(j, "value")); cJSON_Delete(j);
     return send_ok(r, true, NULL);
 }
@@ -307,15 +438,22 @@ void webui_start(void)
     ROUTE("/api/status", HTTP_GET, h_status);
     ROUTE("/api/files", HTTP_GET, h_files);
     ROUTE("/api/files", HTTP_DELETE, h_file_delete);
+    ROUTE("/api/files/owner", HTTP_POST, h_file_owner);
     ROUTE("/files/*", HTTP_GET, h_file_get);
     ROUTE("/api/sync", HTTP_POST, h_sync);
     ROUTE("/api/pin", HTTP_POST, h_pin);
     ROUTE("/api/watch/nearby", HTTP_GET, h_nearby);
     ROUTE("/api/watch/target", HTTP_POST, h_target);
+    ROUTE("/api/watch/remove", HTTP_POST, h_remove_target);
+    ROUTE("/api/watch/name", HTTP_POST, h_watch_name);
     ROUTE("/api/watch/disconnect", HTTP_POST, h_disc);
     ROUTE("/api/watch/unbond", HTTP_POST, h_unbond);
     ROUTE("/api/config", HTTP_POST, h_config);
+    ROUTE("/api/upload/config", HTTP_POST, h_upload_config);
+    ROUTE("/api/upload/retry", HTTP_POST, h_upload_retry);
     ROUTE("/api/time", HTTP_POST, h_time);
+    ROUTE("/api/weather/refresh", HTTP_POST, h_weather_refresh);
+    ROUTE("/api/weather/auth", HTTP_POST, h_weather_auth);
     ROUTE("/api/reboot", HTTP_POST, h_reboot);
     ROUTE("/api/oauth", HTTP_GET, h_oauth_get);
     ROUTE("/api/oauth", HTTP_POST, h_oauth_post);

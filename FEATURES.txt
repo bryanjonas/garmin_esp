@@ -1,0 +1,7 @@
+-Will need to pair with two watches at the same time
+-Will need to automatically download new .FIT files when a watch pairs
+-Will need to automatically push new .FIT files and/or push a message to another server a new .FIT file is available
+-Would like add ConnectIQ functionality with bluetooth/wifi tethering
+-Would like it to launch a simple access point and wifi page to link it to home wifi network
+-Once connected to home wifi, it should serve a minimal page to enable pairing, give awareness of pairing and file status, etc.
+

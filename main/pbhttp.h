@@ -6,6 +6,9 @@
 void pbhttp_handle(uint16_t req, const uint8_t *smart, size_t len);
 void pbhttp_load(void);
 #include <stdbool.h>
+/* Bridge-only Garmin device authentication. Opt-in is tied to the saved watch ID. */
+bool pbhttp_auth_enabled(int slot);
+bool pbhttp_auth_set(int slot, bool enabled);
 void pbhttp_selftest(const char *url, bool post);
 /* implemented in main.c; takes ownership of buf (malloc'ed) */
 void gfdi_send_pb_response(uint16_t req, uint8_t *buf, size_t len);
