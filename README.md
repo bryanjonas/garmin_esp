@@ -4,7 +4,7 @@ Garmin ESP is an unofficial Bluetooth LE companion for Garmin watches. It stores
 
 ## Hardware and firmware
 
-`main` targets the **ESP32-S3-DevKitC-1-N16R8** (16 MB flash, 8 MB octal PSRAM). It stores FIT files in an 11 MB internal SPIFFS partition and does not need an SD card. The classic 4 MB ESP32 also builds from `main`; use the `cardputer-adv-launcher` branch for the M5Stack Cardputer ADV and its M5 Launcher app.
+`main` targets the **ESP32-S3-DevKitC-1-N16R8** (16 MB flash, 8 MB octal PSRAM). It stores FIT files in an 11 MB internal SPIFFS partition and does not need an SD card. The classic 4 MB ESP32 also builds from `main`.
 
 ### Build and flash the DevKit
 
